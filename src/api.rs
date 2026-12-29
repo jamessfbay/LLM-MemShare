@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use axum::{
     extract::{
         rejection::{JsonRejection, PathRejection, QueryRejection},
@@ -1518,10 +1520,11 @@ async fn list_handoffs(
     } else {
         None
     };
-    let mut items = Vec::with_capacity(records.len());
-    for record in records {
-        items.push(render_handoff(&mut tx, &principal, record).await?);
-    }
+    let readable = readable_references(&mut tx, &principal, &records).await?;
+    let items = records
+        .into_iter()
+        .map(|record| handoff_response(record, &readable))
+        .collect();
     audit(
         &mut tx,
         &principal,
@@ -1852,20 +1855,43 @@ async fn render_handoff(
     principal: &PrincipalContext,
     record: HandoffRecord,
 ) -> AppResult<HandoffResponse> {
-    let input_memory_ids = visible_memory_ids(tx, principal, &record.input_memory_ids).await?;
-    let result_memory_ids = visible_memory_ids(tx, principal, &record.result_memory_ids).await?;
-    Ok(HandoffResponse {
+    let readable = readable_references(tx, principal, std::slice::from_ref(&record)).await?;
+    Ok(handoff_response(record, &readable))
+}
+
+async fn readable_references(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: &PrincipalContext,
+    records: &[HandoffRecord],
+) -> AppResult<HashSet<Uuid>> {
+    // Share one authorization snapshot only within this response. A page has
+    // at most 100 records with up to 100 input and 100 result references each.
+    let ids: HashSet<_> = records
+        .iter()
+        .flat_map(|r| r.input_memory_ids.iter().chain(&r.result_memory_ids))
+        .copied()
+        .collect();
+    let ids: Vec<_> = ids.into_iter().collect();
+    visible_memory_ids(tx, principal, &ids).await
+}
+
+fn handoff_response(mut record: HandoffRecord, readable: &HashSet<Uuid>) -> HandoffResponse {
+    let inputs = record.input_memory_ids.len();
+    let results = record.result_memory_ids.len();
+    record.input_memory_ids.retain(|id| readable.contains(id));
+    record.result_memory_ids.retain(|id| readable.contains(id));
+    HandoffResponse {
         id: record.id,
         workspace_id: record.workspace_id,
         source_agent_id: record.source_agent_id,
         target_agent_id: record.target_agent_id,
         status: record.status,
         task: record.task,
-        omitted_input_references: record.input_memory_ids.len() - input_memory_ids.len(),
-        input_memory_ids,
+        omitted_input_references: inputs - record.input_memory_ids.len(),
+        input_memory_ids: record.input_memory_ids,
         result: record.result,
-        omitted_result_references: record.result_memory_ids.len() - result_memory_ids.len(),
-        result_memory_ids,
+        omitted_result_references: results - record.result_memory_ids.len(),
+        result_memory_ids: record.result_memory_ids,
         source_metadata: record.source_metadata,
         result_metadata: record.result_metadata,
         version: record.version,
@@ -1876,16 +1902,16 @@ async fn render_handoff(
         cancelled_at: record.cancelled_at,
         created_at: record.created_at,
         updated_at: record.updated_at,
-    })
+    }
 }
 
 async fn visible_memory_ids(
     tx: &mut Transaction<'_, Postgres>,
     principal: &PrincipalContext,
     ids: &[Uuid],
-) -> AppResult<Vec<Uuid>> {
+) -> AppResult<HashSet<Uuid>> {
     if ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(HashSet::new());
     }
     let rows: Vec<Uuid> = sqlx::query_scalar(AUTHORIZED_MEMORY_IDS)
         .bind(principal.tenant_id)
@@ -1893,12 +1919,7 @@ async fn visible_memory_ids(
         .bind(ids)
         .fetch_all(&mut **tx)
         .await?;
-    let readable: std::collections::HashSet<Uuid> = rows.into_iter().collect();
-    Ok(ids
-        .iter()
-        .copied()
-        .filter(|id| readable.contains(id))
-        .collect())
+    Ok(rows.into_iter().collect())
 }
 
 async fn require_readable_memories(
@@ -1907,7 +1928,7 @@ async fn require_readable_memories(
     ids: &[Uuid],
 ) -> AppResult<()> {
     let visible = visible_memory_ids(tx, principal, ids).await?;
-    if visible.len() == ids.len() {
+    if ids.iter().all(|id| visible.contains(id)) {
         Ok(())
     } else {
         Err(AppError::not_found())
@@ -2101,18 +2122,31 @@ async fn list_memories(
     }
     let (cursor_time, cursor_id) = decode_handoff_cursor(query.cursor.as_deref())?;
     let mut tx = begin_tenant(&state.pool, &principal).await?;
-    let mut items = sqlx::query_as::<_, MemoryResponse>(&format!(
-        "{} AND ($4::timestamptz IS NULL OR (m.updated_at,m.id)<($4,$5)) ORDER BY m.updated_at DESC,m.id DESC LIMIT $6",
-        authorized_memory_select()
-    ))
-    .bind(principal.tenant_id)
-    .bind(principal.principal_id)
-    .bind(q)
-    .bind(cursor_time)
-    .bind(cursor_id)
-    .bind(limit + 1)
-    .fetch_all(&mut *tx)
-    .await?;
+    // Keep the range predicate indexable even with cached generic plans.
+    // Only fixed SQL fragments are interpolated. All request values are bound.
+    let mut sql = authorized_memory_select().to_owned();
+    if !q.is_empty() {
+        sql.push_str(" AND strpos(lower(m.content),lower($4))>0");
+    }
+    if cursor_time.is_some() {
+        sql.push_str(if q.is_empty() {
+            " AND (m.updated_at,m.id)<($4,$5)"
+        } else {
+            " AND (m.updated_at,m.id)<($5,$6)"
+        });
+    }
+    sql.push_str(" ORDER BY m.updated_at DESC,m.id DESC LIMIT $3");
+    let mut page = sqlx::query_as::<_, MemoryResponse>(&sql)
+        .bind(principal.tenant_id)
+        .bind(principal.principal_id)
+        .bind(limit + 1);
+    if !q.is_empty() {
+        page = page.bind(q);
+    }
+    if let (Some(time), Some(id)) = (cursor_time, cursor_id) {
+        page = page.bind(time).bind(id);
+    }
+    let mut items = page.fetch_all(&mut *tx).await?;
     let has_more = items.len() > limit as usize;
     items.truncate(limit as usize);
     let next_cursor = has_more.then(|| {
@@ -2301,7 +2335,6 @@ SELECT m.id,m.workspace_id,m.project_id,m.scope,m.scope_id,m.owner_principal_id,
 FROM memshare.memories m
 JOIN memshare.principals actor ON actor.tenant_id=m.tenant_id AND actor.id=$2
 WHERE m.tenant_id=$1 AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at>now())
-  AND strpos(lower(m.content),lower($3))>0
   AND (
     (actor.kind='user' AND m.scope='private' AND m.owner_principal_id=$2)
     OR (actor.kind='user' AND m.scope='workspace' AND EXISTS(

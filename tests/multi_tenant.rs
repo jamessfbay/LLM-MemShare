@@ -902,10 +902,8 @@ async fn tenant_isolation_grant_and_revocation_flow() {
         .insert("Idempotency-Key", "tenant-a-memory".parse().unwrap());
     let expired_memory_reuse = app.clone().oneshot(expired_memory_reuse).await.unwrap();
     assert_eq!(expired_memory_reuse.status(), StatusCode::CREATED);
-    assert_ne!(
-        response_json(expired_memory_reuse).await["id"],
-        memory["id"]
-    );
+    let reused = response_json(expired_memory_reuse).await;
+    assert_ne!(reused["id"], memory["id"]);
 
     let updated = app
         .clone()
@@ -919,6 +917,31 @@ async fn tenant_isolation_grant_and_revocation_flow() {
         .unwrap();
     assert_eq!(updated.status(), StatusCode::OK);
     assert_eq!(response_json(updated).await["version"], 2);
+    // Exercise the four cached query shapes and ordering across a cursor.
+    for filter in ["", "&q=tENant%20A"] {
+        let path = format!("/v1/memories?limit=1{filter}");
+        let first = app
+            .clone()
+            .oneshot(request("GET", path.clone(), &a.token, None))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let first = response_json(first).await;
+        assert_eq!(first["items"][0]["id"], memory_id);
+        let cursor = first["next_cursor"].as_str().unwrap();
+        let next = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                format!("{path}&cursor={cursor}"),
+                &a.token,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next.status(), StatusCode::OK);
+        assert_eq!(response_json(next).await["items"][0]["id"], reused["id"]);
+    }
     let stale = app
         .clone()
         .oneshot(request(
@@ -1281,7 +1304,26 @@ async fn tenant_isolation_grant_and_revocation_flow() {
         .await
         .unwrap();
     assert_eq!(inbox.status(), StatusCode::OK);
-    assert_eq!(response_json(inbox).await["items"][0]["id"], handoff_id);
+    let inbox = response_json(inbox).await;
+    assert_eq!(inbox["items"][0]["id"], handoff_id);
+    assert_eq!(inbox["items"][0]["input_memory_ids"], json!([]));
+    assert_eq!(inbox["items"][0]["omitted_input_references"], 1);
+
+    // The same reference is visible to the sender, including on a fresh page.
+    let outbox = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/v1/handoffs?direction=outbox&limit=10".to_owned(),
+            source_agent_token,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(outbox.status(), StatusCode::OK);
+    let outbox = response_json(outbox).await;
+    assert_eq!(outbox["items"][0]["input_memory_ids"], json!([memory_id]));
+    assert_eq!(outbox["items"][0]["omitted_input_references"], 0);
 
     let target_view = app
         .clone()
@@ -1485,6 +1527,32 @@ async fn tenant_isolation_grant_and_revocation_flow() {
         .unwrap();
     assert_eq!(cancelled.status(), StatusCode::OK);
     assert_eq!(response_json(cancelled).await["status"], "cancelled");
+
+    // Three tasks share the same reference. Deduplication must not change
+    // per-task omission counts or share the sender's visibility with the target.
+    for (direction, token, expected_ids, omitted) in [
+        ("outbox", source_agent_token, json!([memory_id]), 0),
+        ("inbox", target_agent_token, json!([]), 1),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                format!("/v1/handoffs?direction={direction}&limit=10"),
+                token,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        let tasks = body["items"].as_array().unwrap();
+        assert_eq!(tasks.len(), 3);
+        for task in tasks {
+            assert_eq!(task["input_memory_ids"], expected_ids);
+            assert_eq!(task["omitted_input_references"], omitted);
+        }
+    }
 
     assert_eq!(
         app.clone()

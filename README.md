@@ -58,6 +58,58 @@ External orchestrators run model calls and tool loops. MemShare stores the autho
 | Protocol adapters | Authenticated MCP 2025-06-18 tools subset and A2A 0.2.6 message/task subset with a public Agent Card. |
 | Operations | Tenant quotas, per-credential request limits, tamper-evident audit-chain queries, process-local metrics, embedded migrations, runtime-role checks, coverage, dependency audit, and release provenance. |
 
+## Choosing a memory service
+
+| Project | What it stores or manages | When to use it |
+| --- | --- | --- |
+| LLM-MemShare | Versioned records, explicit grants and leased tasks in PostgreSQL | Your application already runs the agents. You need to control which agent can read a record, claim a task or see its result. |
+| [Graphiti](https://github.com/getzep/graphiti#readme) | A temporal knowledge graph with semantic, keyword and graph search | You need to trace changes in relationships or query facts as of a particular time. |
+| [Hindsight](https://github.com/hindsightai/hindsight#readme) | Memory banks with retain, recall and reflect operations | You want to retrieve related experiences or generate a response from accumulated memories. |
+| [Letta](https://github.com/letta-ai/letta#readme) | Stateful agents and their persistent memory | You want a platform that also manages the agent runtime. |
+
+The linked projects describe their own capabilities. The measurements below compare two versions of LLM-MemShare only. Graph traversal, semantic recall and model inference perform different work from listing authorized records.
+
+## Memory list performance
+
+With **2 million visible records**, fetching the first 50 took about **2–3 ms** after optimization, down from **2.7–2.8 seconds**. Median speedup reached 1,303× in one run and 916× on repeat. The 1,000× target was not consistently met. These measurements cover `GET /v1/memories` without a keyword filter.
+
+The [raw samples](docs/benchmarks/memory-list.jsonl) include the first page and the page reached with its cursor. Both builds returned identical JSON, including item order and the next cursor. Latencies show baseline → optimized. Speedup uses unrounded medians.
+
+| Records | Page | p50 (ms) | p95 (ms) | p50 speedup |
+| ---: | --- | ---: | ---: | ---: |
+| 100,000 | First | 132.06 → 2.53 | 135.73 → 4.18 | 52× |
+| 100,000 | Second | 132.62 → 2.76 | 149.28 → 3.23 | 48× |
+| 1,000,000 | First | 1,376.01 → 2.29 | 1,442.02 → 2.64 | 602× |
+| 1,000,000 | Second | 1,406.57 → 2.04 | 1,458.59 → 2.57 | 689× |
+| 2,000,000 | First | 2,746.74 → 2.11 | 2,981.65 → 2.92 | 1,303× |
+| 2,000,000 | Second | 2,862.17 → 2.24 | 3,154.16 → 2.63 | 1,277× |
+| 2,000,000 (repeat) | First | 2,815.87 → 3.07 | 3,854.61 → 3.76 | 916× |
+| 2,000,000 (repeat) | Second | 2,811.30 → 2.97 | 3,105.13 → 3.45 | 946× |
+
+The baseline [a1a18cf](https://github.com/jamessfbay/LLM-MemShare/commit/a1a18cf14c03a991d7ce3b153760605094f82501) ran first. The candidate then applied [migration 0006](migrations/0006_read_paths.sql) to the same data. The new index follows the tenant-wide cursor order, so PostgreSQL can stop after finding 51 visible records. Empty searches skip text conversion. Handoff pages also batch reference checks into at most one SQL query per page, down from up to 200. That change is separate from the memory timings.
+
+**Test conditions.** Apple M1 Pro, 16 GB RAM, Rust 1.89 release builds, local PostgreSQL 15.14, one HTTP keep-alive client and one database connection. Each page had three warm-ups and 20 timed reads per build. Timing includes authentication, rate accounting, access checks, audit writes and response transfer. The fixture uses one tenant and one workspace with all records visible. PostgreSQL 16+ remains the deployment target.
+
+These are local runs on a shared development machine. An initial 100,000-row test measured 67× and 53×. The table uses the slower rerun with saved samples. Some baseline requests at 2 million rows overlapped with local test builds. The repeat ran separately with fresh data and no concurrent builds.
+
+Selective permissions, expired records and keyword searches can require scanning many more rows. These results do not measure write performance, concurrent throughput or model latency. The new indexes consume disk space and add write overhead. Plan a maintenance window for migration 0006 on large tables because index creation can block writes.
+
+### Reproduce the measurements
+
+Use Python 3, `psql` and a disposable local PostgreSQL server with database and role creation privileges. Set `MEMSHARE_TEST_DATABASE_URL` to a local control database URL as in [API and verification](#api-and-verification). The [benchmark](scripts/benchmark-read.py) creates a temporary database and a non-owner runtime role, prints individual samples and removes both on exit.
+
+```sh
+bench_dir="$(mktemp -d)"
+git archive a1a18cf | tar -x -C "$bench_dir"
+export CARGO_PROFILE_RELEASE_STRIP=none
+cargo build --release --locked --manifest-path "$bench_dir/Cargo.toml"
+cargo build --release --locked
+for rows in 100000 1000000 2000000 2000000; do
+  python3 scripts/benchmark-read.py "$bench_dir/target/release/llm-memshare" \
+    target/release/llm-memshare --rows "$rows" --samples 20
+done
+```
+
 ## Start locally
 
 Requires Rust **1.89+** and PostgreSQL **16+**. The normal development path uses Cargo and a local PostgreSQL service. Follow the [complete setup guide](docs/GETTING_STARTED.md) to create the owner/runtime roles and database first.
