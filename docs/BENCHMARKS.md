@@ -2,6 +2,8 @@
 
 This experiment measures the time an application waits to create one record or fetch one known ID. It also checks what happens when a second reader requests the same record. Use it to estimate the cost of each integration path. A namespace lookup and an authenticated API request provide different guarantees.
 
+For the newer filtered-page and batch experiments see [Retrieval benchmarks](RETRIEVAL_BENCHMARKS.md). The single-ID and quota measurements below predate migration 0008.
+
 ## Measured paths
 
 | Project and version | Timed read and write | Untimed access check |
@@ -78,3 +80,69 @@ python3.11 scripts/summarize-peers.py "$bench_dir/samples.jsonl"
 ```
 
 To verify the published table without installing the competitors, run `python3.11 scripts/summarize-peers.py docs/benchmarks/peer-storage.jsonl`. The checker recalculates each percentile and throughput from the recorded samples and elapsed times.
+
+## MemShare quota and request paths
+
+This second experiment compares [c813ec9](https://github.com/jamessfbay/LLM-MemShare/commit/c813ec92246224e245fab70e8fae8b3a022fe1d0) with the build that introduces [migration 0007](../migrations/0007_quota_usage.sql). Both use authenticated HTTP against local PostgreSQL. Each file records both binary hashes. The peer measurements above predate this experiment. No other service was measured on these large write fixtures.
+
+The baseline locked the tenant limits row and counted live memories for every create. The new path compares two values on the locked row. PostgreSQL statement triggers update usage once per affected tenant. The unique idempotency index arbitrates concurrent requests. The read and success audit share a statement. Pooled connections idle for under one second skip a separate health probe. A socket closed during that interval can fail its next operation. The experiment measures all these changes together.
+
+### Three trials per configuration
+
+The [raw samples](benchmarks/quota-usage.jsonl) use the hardware, driver, verification, payload size and timing method described above. The driver first inserts the indicated background rows directly in the same tenant, outside timing, and runs `VACUUM ANALYZE` on the populated table. For these preloaded runs the quota equals the background count plus the 300 HTTP records. All runs seed 200 records through HTTP, read 100 of those IDs, write 100 more records and verify all 300 payloads. The driver checks tenant denial and grant revocation before timing. Each run uses a fresh database. The baseline ran first except in trial two.
+
+| Build | Background rows | Clients | Read p50 ms | Read p95 ms | Reads/s | Write p50 ms | Write p95 ms | Writes/s | Client + server RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 0 | 1 | 0.815 | 1.122 | 1,155 | 1.403 | 1.816 | 694 | 42.3 + 10.2 |
+| candidate | 0 | 1 | 0.707 | 0.920 | 1,359 | 1.085 | 1.480 | 874 | 42.6 + 10.2 |
+| baseline | 0 | 4 | 1.293 | 2.568 | 2,242 | 3.162 | 4.108 | 1,206 | 42.3 + 10.8 |
+| candidate | 0 | 4 | 1.230 | 2.223 | 2,352 | 2.554 | 3.811 | 1,500 | 42.5 + 10.8 |
+| baseline | 100000 | 4 | 1.339 | 3.113 | 2,099 | 49.631 | 56.149 | 79 | 42.9 + 10.7 |
+| candidate | 100000 | 4 | 1.121 | 2.215 | 2,407 | 2.415 | 3.539 | 1,518 | 42.7 + 10.8 |
+
+### One million background rows
+
+This [single paired run](benchmarks/quota-million.jsonl) used four clients, 40 HTTP seed records, 40 timed reads and 40 timed writes. Both builds verified 80 payloads. Write p50 improved by 104.5× using unrounded values. This shorter run provides an initial scaling check. It cannot establish sustained capacity, a cross-project advantage or a repeatable 1,000× result.
+
+| Build | Background rows | Clients | Read p50 ms | Read p95 ms | Reads/s | Write p50 ms | Write p95 ms | Writes/s | Client + server RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 1000000 | 4 | 1.667 | 8.870 | 1,335 | 272.996 | 315.812 | 14 | 31.6 + 10.8 |
+| candidate | 1000000 | 4 | 1.386 | 2.835 | 1,607 | 2.614 | 3.915 | 1,390 | 28.2 + 10.8 |
+
+### Reproduce the paired runs
+
+Set the local control URL as above. Use the current benchmark script for both binaries. The following commands build the baseline from an archive without changing the working tree.
+
+```sh
+set -eu
+bench_dir="$(mktemp -d)"
+mkdir "$bench_dir/old"
+git archive c813ec9 | tar -x -C "$bench_dir/old"
+export CARGO_PROFILE_RELEASE_STRIP=none
+cargo build --release --locked --manifest-path "$bench_dir/old/Cargo.toml"
+cargo build --release --locked
+python3.11 -m venv "$bench_dir/env"
+py="$bench_dir/env/bin/python"
+"$py" -m pip install psutil==7.2.2
+run_pair() {
+  builds="baseline candidate"
+  if [ "$1" = 2 ]; then builds="candidate baseline"; fi
+  for build in $builds; do
+    binary="$PWD/target/release/llm-memshare"
+    if [ "$build" = baseline ]; then binary="$bench_dir/old/target/release/llm-memshare"; fi
+    MEMSHARE_BENCH_BINARY="$binary" "$py" scripts/benchmark-peers.py memshare \
+      --build "$build" --trial "$1" --clients "$2" --background-rows "$3" \
+      --seed "$4" --samples "$5"
+  done
+}
+for trial in 1 2 3; do
+  run_pair "$trial" 1 0 200 100
+  run_pair "$trial" 4 0 200 100
+  run_pair "$trial" 4 100000 200 100
+done > "$bench_dir/quota-usage.jsonl"
+run_pair 1 4 1000000 40 40 > "$bench_dir/quota-million.jsonl"
+"$py" scripts/summarize-peers.py "$bench_dir/quota-usage.jsonl"
+"$py" scripts/summarize-peers.py "$bench_dir/quota-million.jsonl"
+```
+
+Use the files under `docs/benchmarks/` in the last two commands to check the published numbers without running a database.

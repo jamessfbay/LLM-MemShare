@@ -7,11 +7,12 @@ use axum::{
     },
     http::{request::Parts, HeaderMap, StatusCode},
     middleware,
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -139,6 +140,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/grants/{grant_id}", delete(revoke_grant))
         .route("/v1/credentials/{credential_id}", delete(revoke_credential))
         .route("/v1/memories", post(create_memory).get(list_memories))
+        .route("/v1/memories/batch-read", post(batch_read_memories))
         .route(
             "/v1/memories/{memory_id}",
             get(get_memory).patch(update_memory).delete(delete_memory),
@@ -239,7 +241,7 @@ async fn ready(State(state): State<AppState>) -> AppResult<Json<StatusResponse>>
     )
     .fetch_one(&state.pool)
     .await?;
-    if !schema_ready {
+    if !schema_ready || !crate::db::quota_ready(&state.pool).await? {
         return Err(AppError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "not_ready",
@@ -251,16 +253,18 @@ async fn ready(State(state): State<AppState>) -> AppResult<Json<StatusResponse>>
     }))
 }
 
-async fn handoff_tool_contract() -> AppResult<Json<serde_json::Value>> {
-    let contract = serde_json::from_str(HANDOFF_TOOLS_V1)
-        .map_err(|error| AppError::config(format!("invalid embedded tool contract: {error}")))?;
-    Ok(Json(contract))
+async fn handoff_tool_contract() -> impl axum::response::IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        HANDOFF_TOOLS_V1,
+    )
 }
 
-async fn openapi_contract() -> AppResult<Json<serde_json::Value>> {
-    let contract = serde_json::from_str(include_str!("../contracts/openapi-v1.json"))
-        .map_err(|error| AppError::config(format!("invalid embedded OpenAPI contract: {error}")))?;
-    Ok(Json(contract))
+async fn openapi_contract() -> impl axum::response::IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        include_str!("../contracts/openapi-v1.json"),
+    )
 }
 
 async fn create_principal(
@@ -1269,6 +1273,57 @@ async fn revoke_credential(
     }))
 }
 
+// The unique index serializes duplicate keys. A failed create rolls back the
+// reservation. A concurrent winner may be invisible to the INSERT snapshot,
+// so fetch a live conflict in a second statement while its row is locked.
+enum Reservation {
+    New(Uuid),
+    Replay(Uuid),
+}
+
+async fn reserve_create(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &PrincipalContext,
+    operation: &str,
+    key: &str,
+    hash: &str,
+) -> AppResult<Reservation> {
+    let id = Uuid::new_v4();
+    let inserted = sqlx::query(
+        r#"INSERT INTO memshare.idempotency AS existing
+           (tenant_id,principal_id,operation,key,input_hash,result_id,expires_at)
+           VALUES ($1,$2,$3,$4,$5,$6,now()+interval '24 hours')
+           ON CONFLICT (tenant_id,principal_id,operation,key) DO UPDATE
+           SET input_hash=excluded.input_hash, result_id=excluded.result_id,
+               expires_at=excluded.expires_at, created_at=excluded.created_at
+           WHERE existing.expires_at <= now()"#,
+    )
+    .bind(actor.tenant_id)
+    .bind(actor.principal_id)
+    .bind(operation)
+    .bind(key)
+    .bind(hash)
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    if inserted.rows_affected() == 1 {
+        return Ok(Reservation::New(id));
+    }
+
+    let (previous, result) = sqlx::query_as::<_, (String, Uuid)>(
+        "SELECT input_hash,result_id FROM memshare.idempotency WHERE tenant_id=$1 AND principal_id=$2 AND operation=$3 AND key=$4",
+    )
+    .bind(actor.tenant_id).bind(actor.principal_id).bind(operation).bind(key)
+    .fetch_one(&mut **tx).await?;
+    if previous != hash {
+        return Err(AppError::conflict(
+            "idempotency_conflict",
+            "Idempotency key was used with different input",
+        ));
+    }
+    Ok(Reservation::Replay(result))
+}
+
 async fn create_memory(
     State(state): State<AppState>,
     Extension(principal): Extension<PrincipalContext>,
@@ -1279,27 +1334,17 @@ async fn create_memory(
     let key = idempotency_key(&headers)?;
     let request_hash = canonical_hash(&body)?;
     let mut tx = begin_tenant(&state.pool, &principal).await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(format!(
-            "{}:{}:memory.create:{}",
-            principal.tenant_id, principal.principal_id, key
-        ))
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM memshare.idempotency WHERE tenant_id=$1 AND principal_id=$2 AND operation='memory.create' AND key=$3 AND expires_at<=now()")
-        .bind(principal.tenant_id).bind(principal.principal_id).bind(&key)
-        .execute(&mut *tx).await?;
-    if let Some((old_hash,result_id)) = sqlx::query_as::<_,(String,Uuid)>("SELECT input_hash,result_id FROM memshare.idempotency WHERE tenant_id=$1 AND principal_id=$2 AND operation='memory.create' AND key=$3 AND expires_at>now()")
-        .bind(principal.tenant_id).bind(principal.principal_id).bind(&key)
-        .fetch_optional(&mut *tx).await? {
-        if old_hash != request_hash { return Err(AppError::conflict("idempotency_conflict","Idempotency key was used with different input")); }
-        let memory = fetch_authorized_memory(&mut tx,&principal,result_id,"read").await?;
-        tx.commit().await?;
-        return Ok((StatusCode::OK,Json(memory)));
-    }
+    let id = match reserve_create(&mut tx, &principal, "memory.create", &key, &request_hash).await?
+    {
+        Reservation::New(id) => id,
+        Reservation::Replay(result_id) => {
+            let memory = fetch_authorized_memory(&mut tx, &principal, result_id).await?;
+            tx.commit().await?;
+            return Ok((StatusCode::OK, Json(memory)));
+        }
+    };
     authorize_scope(&mut tx, &principal, &body, "write").await?;
     enforce_quota(&mut tx, principal.tenant_id, "memories").await?;
-    let id = Uuid::new_v4();
     let owner = match body.scope.as_str() {
         "private" | "agent" => Some(body.scope_id),
         _ => None,
@@ -1310,19 +1355,7 @@ async fn create_memory(
         .bind(&body.scope).bind(body.scope_id).bind(owner).bind(principal.principal_id)
         .bind(&body.kind).bind(body.content.trim()).bind(source).bind(body.expires_at)
         .execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO memshare.idempotency(tenant_id,principal_id,operation,key,input_hash,result_id,expires_at) VALUES ($1,$2,'memory.create',$3,$4,$5,$6)")
-        .bind(principal.tenant_id).bind(principal.principal_id).bind(key).bind(request_hash)
-        .bind(id).bind(Utc::now()+Duration::hours(24)).execute(&mut *tx).await?;
-    audit(
-        &mut tx,
-        &principal,
-        "memory.created",
-        "memory",
-        Some(id),
-        "allowed",
-    )
-    .await?;
-    let memory = fetch_authorized_memory(&mut tx, &principal, id, "read").await?;
+    let memory = audited_memory(&mut tx, &principal, id, "memory.created").await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(memory)))
 }
@@ -1372,36 +1405,16 @@ pub(crate) async fn create_handoff_inner(
     let key = idempotency_key(headers)?;
     let request_hash = canonical_hash(&body)?;
     let mut tx = begin_tenant(&state.pool, principal).await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(format!(
-            "{}:{}:handoff.create:{}",
-            principal.tenant_id, principal.principal_id, key
-        ))
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM memshare.idempotency WHERE tenant_id=$1 AND principal_id=$2 AND operation='handoff.create' AND key=$3 AND expires_at<=now()")
-        .bind(principal.tenant_id).bind(principal.principal_id).bind(&key)
-        .execute(&mut *tx).await?;
-    if let Some((old_hash, result_id)) = sqlx::query_as::<_, (String, Uuid)>(
-        "SELECT input_hash,result_id FROM memshare.idempotency WHERE tenant_id=$1 AND principal_id=$2 AND operation='handoff.create' AND key=$3 AND expires_at>now()",
-    )
-    .bind(principal.tenant_id)
-    .bind(principal.principal_id)
-    .bind(&key)
-    .fetch_optional(&mut *tx)
-    .await?
+    let id = match reserve_create(&mut tx, principal, "handoff.create", &key, &request_hash).await?
     {
-        if old_hash != request_hash {
-            return Err(AppError::conflict(
-                "idempotency_conflict",
-                "Idempotency key was used with different input",
-            ));
+        Reservation::New(id) => id,
+        Reservation::Replay(result_id) => {
+            let record = fetch_handoff(&mut tx, principal, result_id).await?;
+            let response = render_handoff(&mut tx, principal, record).await?;
+            tx.commit().await?;
+            return Ok((StatusCode::OK, Json(response)));
         }
-        let record = fetch_handoff(&mut tx, principal, result_id).await?;
-        let response = render_handoff(&mut tx, principal, record).await?;
-        tx.commit().await?;
-        return Ok((StatusCode::OK, Json(response)));
-    }
+    };
 
     let target_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM memshare.principals p JOIN memshare.workspace_memberships wm ON wm.tenant_id=p.tenant_id AND wm.principal_id=p.id WHERE p.tenant_id=$1 AND p.id=$2 AND p.kind='agent' AND p.status='active' AND wm.workspace_id=$3 AND wm.status='active')",
@@ -1436,7 +1449,6 @@ pub(crate) async fn create_handoff_inner(
     require_readable_memories(&mut tx, principal, &body.input_memory_ids).await?;
     enforce_quota(&mut tx, principal.tenant_id, "handoffs").await?;
 
-    let id = Uuid::new_v4();
     let source_metadata = verified_model_metadata(principal, &body.source);
     sqlx::query("INSERT INTO memshare.handoffs(tenant_id,id,workspace_id,source_agent_id,target_agent_id,status,task,input_memory_ids,source_metadata,expires_at) VALUES ($1,$2,$3,$4,$5,'queued',$6,$7,$8,$9)")
         .bind(principal.tenant_id)
@@ -1448,15 +1460,6 @@ pub(crate) async fn create_handoff_inner(
         .bind(body.input_memory_ids)
         .bind(source_metadata)
         .bind(body.expires_at)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("INSERT INTO memshare.idempotency(tenant_id,principal_id,operation,key,input_hash,result_id,expires_at) VALUES ($1,$2,'handoff.create',$3,$4,$5,$6)")
-        .bind(principal.tenant_id)
-        .bind(principal.principal_id)
-        .bind(key)
-        .bind(request_hash)
-        .bind(id)
-        .bind(Utc::now() + Duration::hours(24))
         .execute(&mut *tx)
         .await?;
     audit(
@@ -1495,9 +1498,12 @@ async fn list_handoffs(
         return Err(AppError::invalid("limit must be 1-100"));
     }
     let direction = query.direction.unwrap_or_else(|| "inbox".to_owned());
-    if !matches!(direction.as_str(), "inbox" | "outbox" | "all") {
-        return Err(AppError::invalid("direction must be inbox, outbox, or all"));
-    }
+    let direction_filter = match direction.as_str() {
+        "inbox" => "h.target_agent_id=$2",
+        "outbox" => "h.source_agent_id=$2",
+        "all" => "(h.source_agent_id=$2 OR h.target_agent_id=$2)",
+        _ => return Err(AppError::invalid("direction must be inbox, outbox, or all")),
+    };
     if query
         .status
         .as_deref()
@@ -1507,12 +1513,38 @@ async fn list_handoffs(
     }
     let (cursor_time, cursor_id) = decode_handoff_cursor(query.cursor.as_deref())?;
     let mut tx = begin_tenant(&state.pool, &principal).await?;
-    let records = sqlx::query_as::<_, HandoffRecord>(&format!(
-        "SELECT {} FROM memshare.handoffs h WHERE h.tenant_id=$1 AND (h.expires_at IS NULL OR h.expires_at>now()) AND ($2::text IS NULL OR h.status=$2) AND ($3::timestamptz IS NULL OR (h.created_at,h.id)<($3,$4)) AND (($5='inbox' AND h.target_agent_id=$6) OR ($5='outbox' AND h.source_agent_id=$6) OR ($5='all' AND (h.source_agent_id=$6 OR h.target_agent_id=$6))) AND EXISTS(SELECT 1 FROM memshare.workspace_memberships wm WHERE wm.tenant_id=h.tenant_id AND wm.workspace_id=h.workspace_id AND wm.principal_id=$6 AND wm.status='active') ORDER BY h.created_at DESC,h.id DESC LIMIT $7",
-        handoff_columns("h")
-    ))
-        .bind(principal.tenant_id).bind(query.status).bind(cursor_time).bind(cursor_id)
-        .bind(direction).bind(principal.principal_id).bind(limit).fetch_all(&mut *tx).await?;
+    // Expose the equality and range predicates to cached generic plans.
+    // Only constant SQL fragments are interpolated. User values stay bound.
+    let mut sql = format!(
+        "SELECT {HANDOFF_COLUMNS} FROM memshare.handoffs h
+         WHERE h.tenant_id=$1 AND {direction_filter}
+           AND (h.expires_at IS NULL OR h.expires_at>now())
+           AND EXISTS(SELECT 1 FROM memshare.workspace_memberships wm
+                      WHERE wm.tenant_id=h.tenant_id AND wm.workspace_id=h.workspace_id
+                        AND wm.principal_id=$2 AND wm.status='active')"
+    );
+    if query.status.is_some() {
+        sql.push_str(" AND h.status=$4");
+    }
+    if cursor_time.is_some() {
+        sql.push_str(if query.status.is_some() {
+            " AND (h.created_at,h.id)<($5,$6)"
+        } else {
+            " AND (h.created_at,h.id)<($4,$5)"
+        });
+    }
+    sql.push_str(" ORDER BY h.created_at DESC,h.id DESC LIMIT $3");
+    let mut page = sqlx::query_as::<_, HandoffRecord>(&sql)
+        .bind(principal.tenant_id)
+        .bind(principal.principal_id)
+        .bind(limit);
+    if let Some(status) = query.status {
+        page = page.bind(status);
+    }
+    if let (Some(time), Some(id)) = (cursor_time, cursor_id) {
+        page = page.bind(time).bind(id);
+    }
+    let records = page.fetch_all(&mut *tx).await?;
     let next_cursor = if records.len() == limit as usize {
         records
             .last()
@@ -1827,7 +1859,7 @@ async fn fetch_handoff(
     principal: &PrincipalContext,
     id: Uuid,
 ) -> AppResult<HandoffRecord> {
-    sqlx::query_as::<_, HandoffRecord>(&format!("SELECT {} FROM memshare.handoffs h WHERE h.tenant_id=$1 AND h.id=$2 AND (h.source_agent_id=$3 OR h.target_agent_id=$3) AND (h.expires_at IS NULL OR h.expires_at>now()) AND EXISTS(SELECT 1 FROM memshare.workspace_memberships wm WHERE wm.tenant_id=h.tenant_id AND wm.workspace_id=h.workspace_id AND wm.principal_id=$3 AND wm.status='active')", handoff_columns("h")))
+    sqlx::query_as::<_, HandoffRecord>(&format!("SELECT {} FROM memshare.handoffs h WHERE h.tenant_id=$1 AND h.id=$2 AND (h.source_agent_id=$3 OR h.target_agent_id=$3) AND (h.expires_at IS NULL OR h.expires_at>now()) AND EXISTS(SELECT 1 FROM memshare.workspace_memberships wm WHERE wm.tenant_id=h.tenant_id AND wm.workspace_id=h.workspace_id AND wm.principal_id=$3 AND wm.status='active')", HANDOFF_COLUMNS))
         .bind(principal.tenant_id)
         .bind(id)
         .bind(principal.principal_id)
@@ -1841,7 +1873,7 @@ async fn fetch_handoff_for_update(
     principal: &PrincipalContext,
     id: Uuid,
 ) -> AppResult<HandoffRecord> {
-    sqlx::query_as::<_, HandoffRecord>(&format!("SELECT {} FROM memshare.handoffs h WHERE h.tenant_id=$1 AND h.id=$2 AND (h.source_agent_id=$3 OR h.target_agent_id=$3) AND (h.expires_at IS NULL OR h.expires_at>clock_timestamp()) AND EXISTS(SELECT 1 FROM memshare.workspace_memberships wm WHERE wm.tenant_id=h.tenant_id AND wm.workspace_id=h.workspace_id AND wm.principal_id=$3 AND wm.status='active') FOR UPDATE OF h", handoff_columns("h")))
+    sqlx::query_as::<_, HandoffRecord>(&format!("SELECT {} FROM memshare.handoffs h WHERE h.tenant_id=$1 AND h.id=$2 AND (h.source_agent_id=$3 OR h.target_agent_id=$3) AND (h.expires_at IS NULL OR h.expires_at>clock_timestamp()) AND EXISTS(SELECT 1 FROM memshare.workspace_memberships wm WHERE wm.tenant_id=h.tenant_id AND wm.workspace_id=h.workspace_id AND wm.principal_id=$3 AND wm.status='active') FOR UPDATE OF h", HANDOFF_COLUMNS))
         .bind(principal.tenant_id)
         .bind(id)
         .bind(principal.principal_id)
@@ -1913,7 +1945,7 @@ async fn visible_memory_ids(
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let rows: Vec<Uuid> = sqlx::query_scalar(AUTHORIZED_MEMORY_IDS)
+    let rows: Vec<Uuid> = sqlx::query_scalar(&AUTHORIZED_MEMORY_IDS)
         .bind(principal.tenant_id)
         .bind(principal.principal_id)
         .bind(ids)
@@ -1935,47 +1967,17 @@ async fn require_readable_memories(
     }
 }
 
-fn handoff_columns(alias: &str) -> String {
-    [
-        "id",
-        "workspace_id",
-        "source_agent_id",
-        "target_agent_id",
-        "status",
-        "task",
-        "input_memory_ids",
-        "result",
-        "result_memory_ids",
-        "source_metadata",
-        "result_metadata",
-        "version",
-        "expires_at",
-        "claimed_at",
-        "lease_expires_at",
-        "completed_at",
-        "cancelled_at",
-        "created_at",
-        "updated_at",
-    ]
-    .iter()
-    .map(|column| format!("{alias}.{column}"))
-    .collect::<Vec<_>>()
-    .join(",")
-}
+const HANDOFF_COLUMNS: &str = "h.id,h.workspace_id,h.source_agent_id,h.target_agent_id,
+    h.status,h.task,h.input_memory_ids,h.result,h.result_memory_ids,h.source_metadata,
+    h.result_metadata,h.version,h.expires_at,h.claimed_at,h.lease_expires_at,
+    h.completed_at,h.cancelled_at,h.created_at,h.updated_at";
 
-const AUTHORIZED_MEMORY_IDS: &str = r#"
-SELECT m.id FROM memshare.memories m
-JOIN memshare.principals actor ON actor.tenant_id=m.tenant_id AND actor.id=$2
-WHERE m.tenant_id=$1 AND m.id=ANY($3) AND m.deleted_at IS NULL
-  AND (m.expires_at IS NULL OR m.expires_at>now()) AND (
-    (actor.kind='user' AND m.scope='private' AND m.owner_principal_id=$2)
-    OR (actor.kind='user' AND m.scope='workspace' AND EXISTS(
-      SELECT 1 FROM memshare.workspace_memberships wm WHERE wm.tenant_id=m.tenant_id AND wm.workspace_id=m.workspace_id AND wm.principal_id=$2 AND wm.status='active'))
-    OR (actor.kind='user' AND m.scope='project' AND EXISTS(
-      SELECT 1 FROM memshare.project_memberships pm WHERE pm.tenant_id=m.tenant_id AND pm.workspace_id=m.workspace_id AND pm.project_id=m.project_id AND pm.principal_id=$2 AND pm.status='active'))
-    OR (EXISTS(SELECT 1 FROM memshare.workspace_memberships wm WHERE wm.tenant_id=m.tenant_id AND wm.workspace_id=m.workspace_id AND wm.principal_id=$2 AND wm.status='active')
-      AND EXISTS(SELECT 1 FROM memshare.grants g WHERE g.tenant_id=m.tenant_id AND g.subject_principal_id=$2 AND g.workspace_id=m.workspace_id AND g.scope=m.scope AND g.scope_id=m.scope_id AND 'read'=ANY(g.actions) AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>now()) AND (g.scope<>'agent' OR EXISTS(SELECT 1 FROM memshare.workspace_memberships target_wm WHERE target_wm.tenant_id=g.tenant_id AND target_wm.workspace_id=g.workspace_id AND target_wm.principal_id=g.scope_id AND target_wm.status='active'))))
-  )"#;
+static AUTHORIZED_MEMORY_IDS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "SELECT id FROM ({} AND m.id=ANY($3)) AS visible",
+        authorized_memory_select()
+    )
+});
 
 fn verified_model_metadata(
     principal: &PrincipalContext,
@@ -2103,6 +2105,7 @@ fn validate_handoff_protocol(value: &str, field: &str) -> AppResult<()> {
 #[derive(Deserialize)]
 struct ListQuery {
     q: Option<String>,
+    kind: Option<String>,
     limit: Option<i64>,
     cursor: Option<String>,
 }
@@ -2120,26 +2123,38 @@ async fn list_memories(
     if q.len() > 500 {
         return Err(AppError::invalid("q must be at most 500 characters"));
     }
+    if query
+        .kind
+        .as_deref()
+        .is_some_and(|kind| !valid_memory_kind(kind))
+    {
+        return Err(AppError::invalid("invalid memory kind"));
+    }
     let (cursor_time, cursor_id) = decode_handoff_cursor(query.cursor.as_deref())?;
     let mut tx = begin_tenant(&state.pool, &principal).await?;
     // Keep the range predicate indexable even with cached generic plans.
-    // Only fixed SQL fragments are interpolated. All request values are bound.
+    // Bind every request value. Only parameter numbers are interpolated.
     let mut sql = authorized_memory_select().to_owned();
+    let mut next = 4;
+    if query.kind.is_some() {
+        sql.push_str(" AND m.kind=$4");
+        next += 1;
+    }
     if !q.is_empty() {
-        sql.push_str(" AND strpos(lower(m.content),lower($4))>0");
+        sql.push_str(&format!(" AND strpos(lower(m.content),lower(${next}))>0"));
+        next += 1;
     }
     if cursor_time.is_some() {
-        sql.push_str(if q.is_empty() {
-            " AND (m.updated_at,m.id)<($4,$5)"
-        } else {
-            " AND (m.updated_at,m.id)<($5,$6)"
-        });
+        sql.push_str(&format!(" AND (m.updated_at,m.id)<(${next},${})", next + 1));
     }
     sql.push_str(" ORDER BY m.updated_at DESC,m.id DESC LIMIT $3");
     let mut page = sqlx::query_as::<_, MemoryResponse>(&sql)
         .bind(principal.tenant_id)
         .bind(principal.principal_id)
         .bind(limit + 1);
+    if let Some(kind) = query.kind {
+        page = page.bind(kind);
+    }
     if !q.is_empty() {
         page = page.bind(q);
     }
@@ -2166,22 +2181,86 @@ async fn list_memories(
     Ok(Json(CursorListResponse { items, next_cursor }))
 }
 
+#[derive(Deserialize)]
+struct BatchOptions {
+    view: Option<BatchView>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum BatchView {
+    Full,
+    Content,
+}
+
+pub(crate) fn valid_batch_ids(ids: &[Uuid]) -> bool {
+    (1..=100).contains(&ids.len()) && ids.iter().collect::<HashSet<_>>().len() == ids.len()
+}
+
+async fn batch_read_memories(
+    State(state): State<AppState>,
+    Extension(principal): Extension<PrincipalContext>,
+    ApiQuery(options): ApiQuery<BatchOptions>,
+    ApiJson(body): ApiJson<crate::model::BatchReadRequest>,
+) -> AppResult<Response> {
+    use crate::model::{ListResponse, MemoryContent};
+    let ids = body.ids;
+    if !valid_batch_ids(&ids) {
+        return Err(AppError::invalid("expected 1-100 distinct memory IDs"));
+    }
+    let compact = matches!(options.view, Some(BatchView::Content));
+    // Filter before returning rows. Missing, expired, deleted and inaccessible
+    // IDs have the same representation, including across tenant boundaries.
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "{} AND m.id=ANY($3) ORDER BY array_position($3,m.id)",
+            authorized_memory_select()
+        )
+    });
+    static CONTENT_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!("SELECT id,kind,content FROM ({}) visible", SQL.as_str())
+    });
+    let mut tx = begin_tenant(&state.pool, &principal).await?;
+    let rows = sqlx::query(if compact { &CONTENT_SQL } else { &SQL })
+        .bind(principal.tenant_id)
+        .bind(principal.principal_id)
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+    use sqlx::FromRow;
+    let response = if compact {
+        let items = rows
+            .iter()
+            .map(MemoryContent::from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        Json(ListResponse { items }).into_response()
+    } else {
+        let items = rows
+            .iter()
+            .map(MemoryResponse::from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        Json(ListResponse { items }).into_response()
+    };
+    audit(
+        &mut tx,
+        &principal,
+        "memory.batch_read",
+        "memory",
+        None,
+        "allowed",
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(response)
+}
+
 async fn get_memory(
     State(state): State<AppState>,
     Extension(principal): Extension<PrincipalContext>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<Json<MemoryResponse>> {
     let mut tx = begin_tenant(&state.pool, &principal).await?;
-    let value = fetch_authorized_memory(&mut tx, &principal, id, "read").await?;
-    audit(
-        &mut tx,
-        &principal,
-        "memory.read",
-        "memory",
-        Some(id),
-        "allowed",
-    )
-    .await?;
+    let value = audited_memory(&mut tx, &principal, id, "memory.read").await?;
     tx.commit().await?;
     Ok(Json(value))
 }
@@ -2212,7 +2291,7 @@ async fn list_memory_versions(
         return Err(AppError::invalid("invalid cursor"));
     }
     let mut tx = begin_tenant(&state.pool, &principal).await?;
-    fetch_authorized_memory(&mut tx, &principal, id, "read").await?;
+    fetch_authorized_memory(&mut tx, &principal, id).await?;
     let mut items = sqlx::query_as::<_, MemoryVersionResponse>(
         "SELECT version,content,changed_by,changed_at FROM memshare.memory_versions WHERE tenant_id=$1 AND memory_id=$2 AND ($3::integer IS NULL OR version<$3) ORDER BY version DESC LIMIT $4",
     )
@@ -2271,16 +2350,7 @@ async fn update_memory(
             "Memory version has changed",
         ));
     }
-    audit(
-        &mut tx,
-        &principal,
-        "memory.updated",
-        "memory",
-        Some(id),
-        "allowed",
-    )
-    .await?;
-    let value = fetch_authorized_memory(&mut tx, &principal, id, "read").await?;
+    let value = audited_memory(&mut tx, &principal, id, "memory.updated").await?;
     tx.commit().await?;
     Ok(Json(value))
 }
@@ -2350,11 +2420,48 @@ async fn fetch_authorized_memory(
     tx: &mut Transaction<'_, Postgres>,
     p: &PrincipalContext,
     id: Uuid,
+) -> AppResult<MemoryResponse> {
+    let sql = format!("{} AND m.id=$3", authorized_memory_select());
+    sqlx::query_as(&sql)
+        .bind(p.tenant_id)
+        .bind(p.principal_id)
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(AppError::not_found)
+}
+
+async fn audited_memory(
+    tx: &mut Transaction<'_, Postgres>,
+    p: &PrincipalContext,
+    id: Uuid,
     action: &str,
 ) -> AppResult<MemoryResponse> {
-    let value=sqlx::query_as::<_,MemoryResponse>(r#"SELECT m.id,m.workspace_id,m.project_id,m.scope,m.scope_id,m.owner_principal_id,m.creator_principal_id,m.kind,m.content,m.source,m.version,m.created_at,m.updated_at FROM memshare.memories m JOIN memshare.principals actor ON actor.tenant_id=m.tenant_id AND actor.id=$2 WHERE m.tenant_id=$1 AND m.id=$3 AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at>now()) AND ((actor.kind='user' AND m.scope='private' AND m.owner_principal_id=$2) OR (actor.kind='user' AND m.scope='workspace' AND EXISTS(SELECT 1 FROM memshare.workspace_memberships wm WHERE wm.tenant_id=m.tenant_id AND wm.workspace_id=m.workspace_id AND wm.principal_id=$2 AND wm.status='active' AND ($4='read' OR wm.role='admin' OR m.creator_principal_id=$2))) OR (actor.kind='user' AND m.scope='project' AND EXISTS(SELECT 1 FROM memshare.project_memberships pm WHERE pm.tenant_id=m.tenant_id AND pm.workspace_id=m.workspace_id AND pm.project_id=m.project_id AND pm.principal_id=$2 AND pm.status='active' AND ($4='read' OR pm.role='admin' OR m.creator_principal_id=$2))) OR (EXISTS(SELECT 1 FROM memshare.workspace_memberships wm WHERE wm.tenant_id=m.tenant_id AND wm.workspace_id=m.workspace_id AND wm.principal_id=$2 AND wm.status='active') AND EXISTS(SELECT 1 FROM memshare.grants g WHERE g.tenant_id=m.tenant_id AND g.subject_principal_id=$2 AND g.workspace_id=m.workspace_id AND g.scope=m.scope AND g.scope_id=m.scope_id AND $4=ANY(g.actions) AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>now()) AND (g.scope<>'agent' OR EXISTS(SELECT 1 FROM memshare.workspace_memberships target_wm WHERE target_wm.tenant_id=g.tenant_id AND target_wm.workspace_id=g.workspace_id AND target_wm.principal_id=g.scope_id AND target_wm.status='active')))))"#)
-        .bind(p.tenant_id).bind(p.principal_id).bind(id).bind(action).fetch_optional(&mut **tx).await?;
-    value.ok_or_else(AppError::not_found)
+    // Only an authorized row can produce a success event. Audit failure
+    // aborts the statement and any create in this transaction.
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            r#"WITH visible AS MATERIALIZED ({} AND m.id=$3),
+           logged AS (
+             INSERT INTO memshare.audit_events
+             (tenant_id,id,actor_principal_id,credential_id,action,outcome,target_type,target_id,request_id)
+             SELECT $1,$4,$2,$5,$6,'allowed','memory',id,$7 FROM visible
+           )
+           SELECT * FROM visible"#,
+            authorized_memory_select()
+        )
+    });
+    sqlx::query_as(&SQL)
+        .bind(p.tenant_id)
+        .bind(p.principal_id)
+        .bind(id)
+        .bind(Uuid::new_v4())
+        .bind(p.credential_id)
+        .bind(action)
+        .bind(&p.request_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(AppError::not_found)
 }
 
 async fn fetch_authorized_memory_for_update(
@@ -2582,54 +2689,18 @@ async fn enforce_quota(
     tenant_id: Uuid,
     resource: &str,
 ) -> AppResult<()> {
-    let limit: i64 =
-        match resource {
-            "principals" => sqlx::query_scalar(
-                "SELECT max_principals FROM memshare.tenant_limits WHERE tenant_id=$1 FOR UPDATE",
-            )
-            .bind(tenant_id)
-            .fetch_one(&mut **tx)
-            .await?,
-            "memories" => {
-                sqlx::query_scalar(
-                    "SELECT max_memories FROM memshare.tenant_limits WHERE tenant_id=$1 FOR UPDATE",
-                )
-                .bind(tenant_id)
-                .fetch_one(&mut **tx)
-                .await?
-            }
-            "handoffs" => {
-                sqlx::query_scalar(
-                    "SELECT max_handoffs FROM memshare.tenant_limits WHERE tenant_id=$1 FOR UPDATE",
-                )
-                .bind(tenant_id)
-                .fetch_one(&mut **tx)
-                .await?
-            }
-            _ => return Err(AppError::config("unknown quota resource")),
-        };
-    let count: i64 = match resource {
-        "principals" => sqlx::query_scalar(
-            "SELECT count(*) FROM memshare.principals WHERE tenant_id=$1",
-        )
-        .bind(tenant_id)
-        .fetch_one(&mut **tx)
-        .await?,
-        "memories" => sqlx::query_scalar(
-            "SELECT count(*) FROM memshare.memories WHERE tenant_id=$1 AND deleted_at IS NULL",
-        )
-        .bind(tenant_id)
-        .fetch_one(&mut **tx)
-        .await?,
-        "handoffs" => sqlx::query_scalar(
-            "SELECT count(*) FROM memshare.handoffs WHERE tenant_id=$1 AND status IN ('queued','claimed')",
-        )
-        .bind(tenant_id)
-        .fetch_one(&mut **tx)
-        .await?,
-        _ => unreachable!("resource validated above"),
+    // Hold the same row lock through the INSERT and its usage trigger.
+    let sql = match resource {
+        "principals" => "SELECT used_principals < max_principals FROM memshare.tenant_limits WHERE tenant_id=$1 FOR UPDATE",
+        "memories" => "SELECT used_memories < max_memories FROM memshare.tenant_limits WHERE tenant_id=$1 FOR UPDATE",
+        "handoffs" => "SELECT used_handoffs < max_handoffs FROM memshare.tenant_limits WHERE tenant_id=$1 FOR UPDATE",
+        _ => return Err(AppError::config("unknown quota resource")),
     };
-    if count >= limit {
+    let available: bool = sqlx::query_scalar(sql)
+        .bind(tenant_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    if !available {
         Err(AppError::quota_exceeded(resource))
     } else {
         Ok(())
@@ -2652,14 +2723,19 @@ fn validate_actions(actions: &[String]) -> AppResult<()> {
         Ok(())
     }
 }
+fn valid_memory_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "preference" | "fact" | "experience" | "task_state" | "unverified"
+    )
+}
+
 fn validate_memory(b: &CreateMemoryRequest) -> AppResult<()> {
     if !matches!(
         b.scope.as_str(),
         "private" | "workspace" | "project" | "agent"
-    ) || !matches!(
-        b.kind.as_str(),
-        "preference" | "fact" | "experience" | "task_state" | "unverified"
-    ) || b.content.trim().is_empty()
+    ) || !valid_memory_kind(&b.kind)
+        || b.content.trim().is_empty()
         || b.content.len() > 50000
     {
         Err(AppError::invalid("invalid memory scope, kind, or content"))
@@ -2721,11 +2797,32 @@ mod tests {
     fn openapi_contract_is_current_and_covers_operational_routes() {
         let contract: serde_json::Value =
             serde_json::from_str(include_str!("../contracts/openapi-v1.json")).unwrap();
+        fn check_references(root: &serde_json::Value, node: &serde_json::Value) {
+            match node {
+                serde_json::Value::Object(fields) => {
+                    if let Some(reference) = fields.get("$ref") {
+                        let path = reference.as_str().unwrap().strip_prefix('#').unwrap();
+                        assert!(root.pointer(path).is_some(), "broken reference {path}");
+                    }
+                    for field in fields.values() {
+                        check_references(root, field);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        check_references(root, item);
+                    }
+                }
+                _ => {}
+            }
+        }
+        check_references(&contract, &contract);
         assert_eq!(contract["info"]["version"], env!("CARGO_PKG_VERSION"));
         for path in [
             "/metrics",
             "/v1/tenant/limits",
             "/v1/admin/audit-events",
+            "/v1/memories/batch-read",
             "/v1/memories/{memory_id}/versions",
             "/v1/mcp",
             "/v1/a2a",

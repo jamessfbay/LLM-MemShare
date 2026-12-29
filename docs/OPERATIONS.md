@@ -9,6 +9,9 @@ The supported local workflow is documented in [getting started](GETTING_STARTED.
 | `MEMSHARE_DATABASE_URL` | Required | Owner URL for migrations/provisioning; non-owner runtime URL for `serve`. |
 | `MEMSHARE_BIND` | `127.0.0.1:8080` | API listener; `serve --bind` can override it. |
 | `MEMSHARE_DATABASE_MAX_CONNECTIONS` | `20` | Per-process pool size, allowed range 1–200. |
+| `MEMSHARE_CACHE_TENANT` | Unset | Tenant UUID for the optional content cache. Set both UUIDs together. |
+| `MEMSHARE_CACHE_WORKSPACE` | Unset | One read-mostly workspace UUID per API instance. |
+| `MEMSHARE_CACHE_MIB` | `64` | Estimated snapshot budget per instance, 1–2048 MiB. |
 | `MEMSHARE_PUBLIC_BASE_URL` | `http://MEMSHARE_BIND` | Canonical HTTP(S) origin advertised by the public A2A Agent Card; forwarded host headers are not trusted. |
 | `MEMSHARE_BOOTSTRAP_TOKEN` | Required for bootstrap only | First administrator credential, at least 32 bytes; generate randomly. |
 | `RUST_LOG` | `llm_memshare=info,tower_http=info` | Structured tracing filter. |
@@ -47,7 +50,43 @@ Runtime startup checks superuser, RLS bypass, role/database creation, and table 
 
 The current migrations create the tenant schema, handoffs, leased handoff states, lifecycle enforcement, and operational controls. Migration `0003_handoff_leases.sql` adds constraints requiring leases on claimed/completed records; deployments with pre-existing claimed/completed handoffs from `0002` require an operator-reviewed data backfill before applying it. Migration `0004_principal_lifecycle.sql` disables agents with inactive owners, revokes affected credentials and stale grants, and strengthens authentication. Migration `0005_operational_controls.sql` installs or relocates `pgcrypto` into the `public` schema, backfills a per-tenant audit hash chain, adds tenant limits, per-credential request counters, credential-linked audit metadata, supporting indexes, and the `authenticate_request` function. Review chain backfill and limit defaults, ensure the migration identity can create or relocate the extension, and grant runtime execution on the new function before starting 0.2.0. A migration failure is not a completed upgrade. Do not edit SQLx migration history to bypass a mismatch.
 
+Migration `0006` builds pagination and request cleanup indexes. Schedule downtime for `0007_quota_usage.sql`. Drain writers and API instances before upgrading. The migration takes exclusive locks on tenant limits, principals, memories and handoffs while it backfills counts and installs nine statement triggers. It restores forced row security before committing. Startup and readiness check that all nine triggers are enabled. The existing runtime role needs table-level access to the new columns under the documented grants.
+
+Keep triggers enabled during ordinary imports. Avoid `TRUNCATE`, trigger bypass and direct changes to usage columns. After a restore or privileged maintenance, run this check once per tenant with the correct tenant context before resuming traffic. If the counts disagree, keep writes paused and reconcile from the underlying tables. Large checks can scan an entire tenant.
+
+```sql
+BEGIN;
+SELECT set_config('memshare.tenant_id', 'TENANT_UUID', true);
+SELECT used_principals = (SELECT count(*) FROM memshare.principals p WHERE p.tenant_id=l.tenant_id) AS principals_ok,
+       used_memories = (SELECT count(*) FROM memshare.memories m WHERE m.tenant_id=l.tenant_id AND deleted_at IS NULL) AS memories_ok,
+       used_handoffs = (SELECT count(*) FROM memshare.handoffs h WHERE h.tenant_id=l.tenant_id AND status IN ('queued','claimed')) AS handoffs_ok
+FROM memshare.tenant_limits l WHERE l.tenant_id=memshare.current_tenant_id();
+ROLLBACK;
+```
+
 There is no automatic down-migration or compatibility guarantee during beta. After accepting new writes, restoring an old database backup can lose data. Plan a forward repair or a tested reconciliation path instead. Legacy prototype imports are not implemented.
+
+Migration `0008_memory_kind_pages.sql` adds a partial B-tree on tenant, kind, update time and ID for live rows. Run the migration during a maintenance window. Index creation can block writes and consumes disk space. The original tenant-wide index remains necessary for mixed-kind pages. Both indexes add maintenance work on writes.
+
+The batch endpoint accepts up to 100 memories per request. The request limiter counts the batch once and the audit chain records a single batch event. Size response bandwidth and memory for the expected content and metadata sizes.
+
+## Optional workspace cache
+
+Apply migration `0009_workspace_reads.sql` with the owner role. Allow a maintenance window for locks on tenant limits and memories. The migration adds a tenant generation UUID, three invalidation triggers and a security-invoker audit function. Installations with restricted function defaults must grant the runtime role execution on `memshare.audit_workspace_batch(uuid,uuid,uuid,text,uuid,uuid,text)`. Workspace updates and deletes take a tenant limits row lock even with caching disabled.
+
+Choose a read-mostly workspace whose shared content may reside in API process memory. Set the two UUIDs from provisioning and restart selected instances. For example
+
+```sh
+MEMSHARE_CACHE_TENANT="$TENANT_ID" MEMSHARE_CACHE_WORKSPACE="$WORKSPACE_ID" \
+  MEMSHARE_CACHE_MIB=384 MEMSHARE_DATABASE_URL="$MEMSHARE_RUNTIME_DATABASE_URL" \
+  cargo run --release --locked -- serve
+```
+
+Startup loads up to one million live, non-expiring workspace records in UUID order before opening the listener. Size readiness timeouts accordingly. The budget counts serialized content and 96 bytes of estimated overhead per row. Allocator overhead, connections and in-flight responses use additional memory. Allow room for an old and a new snapshot during refresh. Each replica allocates its own copy. Remove both UUID settings and restart to disable preloading.
+
+Only `POST /v1/memories/batch-read?view=content` with an exact `application/json` content type and a known body size up to 8192 bytes is eligible. All IDs must be present. Monitor `memshare_workspace_batch_hits_total` per instance. Other requests and stale snapshots use regular database reads. An invalidation in any workspace of the tenant can cause misses until the next reload. One background task checks the generation and tenant usage every 30 seconds. Frequent changes can make reload cost outweigh the benefit.
+
+Keep triggers enabled and connect to the same writable primary. Drain API instances before restores, bulk maintenance with disabled triggers or database replacement. Restart them afterwards to discard old copies. An expired grant, removed membership or changed generation prevents delivery from the old snapshot even while a reload is pending. Superseded data may remain in process memory until refresh and in-flight requests finish.
 
 ## Health and shutdown
 
@@ -95,7 +134,7 @@ Each tenant has one `tenant_limits` row. Defaults and supported update ranges ar
 | `max_handoffs` | 100,000 | 1–100,000,000 | Handoffs in `queued` or `claimed` state. |
 | `requests_per_minute` | 6,000 | 1–10,000,000 | Protected requests per credential and database-clock minute. |
 
-Tenant administrators read or patch limits at `/v1/tenant/limits`. Resource creation locks the limit row, counts current rows, and returns 429 `quota_exceeded` at the boundary. Authentication atomically increments the per-credential minute counter before entering a tenant transaction. Successful authenticated responses include `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and Unix-seconds `X-RateLimit-Reset`. A rejected window returns 429 `rate_limited`. Counter rows older than two hours are cleaned opportunistically during authentication.
+Tenant administrators read or patch limits at `/v1/tenant/limits`. Resource creation locks the limit row, checks the corresponding usage counter and returns 429 `quota_exceeded` at the boundary. Authentication atomically increments the per-credential minute counter before entering a tenant transaction. Successful authenticated responses include `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and Unix-seconds `X-RateLimit-Reset`. A rejected window returns 429 `rate_limited`. Counter rows older than two hours are cleaned opportunistically during authentication.
 
 Tenant administrators can page through `/v1/admin/principals`, `/workspaces`, `/grants`, `/credentials`, and `/audit-events`. Each list endpoint accepts `limit` and an opaque `cursor`. Credential output includes status, expiry, revocation, and `last_used_at`, never token hashes or values. Audit output includes actor, credential, action, outcome, target identifiers, request ID, time, monotonic tenant chain position, previous hash, and event hash, never request or memory content. `GET /v1/admin/audit-events/verify` recalculates all tenant event hashes in chain-position order and compares the last event with `audit_chain_heads`.
 

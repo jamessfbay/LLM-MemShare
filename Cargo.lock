@@ -1117,6 +1117,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "clap",
+ "futures-util",
  "rand 0.8.8",
  "reqwest",
  "serde",

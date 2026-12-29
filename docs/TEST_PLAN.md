@@ -36,14 +36,15 @@ There are currently **12 unit tests and 2 PostgreSQL integration tests**, with m
 | Input contracts | Token randomness, bootstrap name bounds, grant action allowlist, tool input parsing, current OpenAPI route inventory, contract JSON, handoff cursor round trip and malformed cursor rejection. |
 | Runtime role | Non-owner role accepted; database owner rejected. |
 | Tenant isolation | Tenant B cannot read A's memory or handoff; direct SQL under B's runtime context cannot see A's memory. |
-| Memory grants | Agent denied before grant, allowed after read grant, denied after revocation. |
+| Memory grants | Single and batch reads before, during and after an agent grant. Mixed-visibility batches, missing and deleted IDs, tenant isolation, input order, duplicates, bounds and all kind/query/cursor combinations. |
 | Shared memory roles | Workspace member reads but cannot mutate another user's record without authority. |
+| Compact batch cache | Verify the hit counter, rate limits, expired grant, removed membership, foreign tenant, mixed misses, audit failure, hard deletion and TTL invalidation. The three-process verifier updates and deletes a preloaded memory on another server. |
 | Writes and retries | Idempotent replay, different-input collision, expired-key reuse for memory and handoff creation, memory cursor/history, stale version, updates, logical deletion. |
 | Request errors | Malformed JSON, UUID path, and query values use JSON errors. |
 | Administration | Additional administrator and service creation, expiry-preserving credential rotation, grant revocation on workspace removal, principal disablement, owner-agent disablement and authentication, and project-membership removal when workspace membership is removed. |
 | Handoffs | Self-handoff rejection, directional grant, target inbox, claim, stale-version conflict, release/reclaim, typed result, cancellation, participant and tenant denial, removed-member denial, memory-reference omission. |
 | Provider envelopes | OpenAI-style create/claim and Anthropic-style create/complete within the real PostgreSQL journey; parser unit fixtures. |
-| Operational controls | Tenant limit read/update, principal quota rejection, per-credential request rejection, `last_used_at`, process metrics, and cursor-based admin queries. |
+| Operational controls | Upgrade from populated schema 0006, live and expired usage counts, concurrent writes to the last slot, retry after quota rejection, capacity release after deletion or handoff settlement, principal quota rejection, request windows, `last_used_at`, metrics, and admin cursors. |
 | Audit | Successful and best-effort denied-request metadata, request/credential identity, hash linkage, full-chain verification, and deterministic chain positions when transaction timestamp order differs from append order. |
 | Concurrency and clocks | Opposing grant insertion, grant versus agent lifecycle changes, database-clock lease expiry/reclaim, credential revocation, and transaction-local context reuse after commit. |
 | Rust client | Base URL normalization, authenticated request path/header/body checks, typed success and 429 decoding, unreadable error fallback, transport failure, and compilation across all targets. |

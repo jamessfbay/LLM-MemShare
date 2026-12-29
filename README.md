@@ -50,7 +50,7 @@ External orchestrators run model calls and tool loops. MemShare stores the autho
 | Multiple tenants | Operator provisioning, tenant-scoped identities, database row-level security. |
 | Administration | Users, services, agents, tenant roles, workspaces, projects, memberships, lifecycle controls, tenant suspension, and cursor-based tenant-admin queries. |
 | Credentials | Random bearer tokens, digest storage, expiration, revocation, rotation. |
-| Permissioned memory | Private/workspace/project/agent scopes, explicit grants, CRUD, keyword filtering, stable cursors, authorized version history, logical deletion. |
+| Permissioned memory | Private/workspace/project/agent scopes, explicit grants, CRUD, kind and substring filters, stable cursors, ordered batch reads, authorized version history, logical deletion. |
 | Safe retries | Idempotency keys for creation; versions and row locks for mutations. |
 | Agent handoffs | Inbox/outbox with cursors, create, claim, lease recovery, release, complete, cancel. |
 | Cross-LLM exchange | Native JSON plus OpenAI-style and Anthropic-style envelopes for create, claim, and complete. |
@@ -64,10 +64,65 @@ External orchestrators run model calls and tool loops. MemShare stores the autho
 | --- | --- | --- |
 | LLM-MemShare | Versioned records, explicit grants and leased tasks in PostgreSQL | Your application already runs the agents. You need to control which agent can read a record, claim a task or see its result. |
 | [Mem0](https://github.com/mem0ai/mem0) | Memory associated with users, agents and runs | You want to extract and retrieve user preferences across sessions. |
+| [Chroma](https://docs.trychroma.com/) | Documents, metadata and embeddings in collections | You want to retrieve documents by ID or run similarity searches. |
+| [LangGraph PostgresStore](https://reference.langchain.com/python/langgraph/store/postgres/PostgresStore) | Namespaced records in PostgreSQL | You already run LangGraph and need persistent state across threads. |
 | [LangMem](https://langchain-ai.github.io/langmem/reference/tools/) | Memory management tools with configurable LangGraph store namespaces | You already use LangGraph and want tools for agents to manage long-term memory. |
 | [Graphiti](https://github.com/getzep/graphiti#readme) | A temporal knowledge graph with semantic, keyword and graph search | You need to trace changes in relationships or query facts as of a particular time. |
 | [Hindsight](https://github.com/hindsightai/hindsight#readme) | Memory banks with retain, recall and reflect operations | You want to retrieve related experiences or generate a response from accumulated memories. |
 | [Letta](https://github.com/letta-ai/letta#readme) | Stateful agents and their persistent memory | You want a platform that also manages the agent runtime. |
+
+## Retrieving shared context
+
+For the latest task updates, request `GET /v1/memories?kind=task_state&limit=10`. When a handoff supplies memory IDs, use [`POST /v1/memories/batch-read`](docs/API.md#retrieve-related-memories) to fetch up to 100 in one request. The service checks current access and returns visible records in the requested order. A batch generates one audit event. Use individual GETs when every memory must appear separately in the audit chain.
+
+### Five-project comparison
+
+How long does it take to load **100 known IDs from one million records**? With all IDs in its optional workspace cache, embedded MemShare had the lowest median latency of the six integrations for both changing and repeated batches. It still checked credentials, access, rate limits and the snapshot version in PostgreSQL and committed one audit event per batch.
+
+| Integration and raw samples | Changing IDs (ms) | Same IDs (ms) | Changing / same latency vs. MemShare |
+| --- | ---: | ---: | ---: |
+| [MemShare, embedded Rust with preloaded content](docs/benchmarks/embedded-ten-million.jsonl) | 0.592 | 0.419 | 1.00× / 1.00× |
+| [Mem0 2.2.1, 100 local get calls](docs/benchmarks/mem0-million.jsonl) | 0.984 | 0.737 | 1.66× / 1.76× |
+| [Chroma 1.5.9, persistent collection](docs/benchmarks/chroma-million.jsonl) | 15.765 | 2.224 | 26.62× / 5.31× |
+| [LangGraph PostgresStore 3.3.0, native batch](docs/benchmarks/retrieval-million.jsonl) | 4.293 | 2.785 | 7.25× / 6.65× |
+| [Letta 0.16.8, core memory blocks](docs/benchmarks/letta-million.jsonl) | 19.679 | 12.428 | 33.22× / 29.69× |
+| [Graphiti 1.0.1, embedded Relate 1.0.1](docs/benchmarks/episodes-million.jsonl) | 2,174.320 | 2,194.123 | 3,670.90× / 5,241.25× |
+
+The last column divides each integration's median latency by MemShare's for each pattern. For example, changing IDs took 1.66× as long with Mem0. Only Graphiti with embedded Relate exceeded a 1,000× ratio. Mem0 used 100 serial calls against embedded Qdrant. The other paths used batch APIs. Direct Qdrant is a separate control in the next table.
+
+These local runs used one worker, 128-byte payloads and the same seeded ID lists. Each cell reports the median of three trial p50s with three warm-ups and ten timed batches per pattern. We reran MemShare after optimization and used the archived results for the five other clients. Setup and preloading are excluded. Different backends, cache states and access policies affect latency. The results cover known-ID retrieval only.
+
+For comparison, the [earlier full-record HTTP path](docs/RETRIEVAL_BENCHMARKS.md#million-row-follow-up) took **10.991 ms** for changing IDs and **1.332 ms** for repeated IDs without preloading. Mem0 was faster on both and LangGraph was faster on changing IDs. See the [method and reproduction steps](docs/RETRIEVAL_BENCHMARKS.md#five-project-comparison) or regenerate this table with `python3 scripts/summarize-retrieval.py --compare`.
+
+### Compact reads over HTTP and in process
+
+For read-mostly workspaces, use `POST /v1/memories/batch-read?view=content` or Rust `batch_read_content(&ids)` to fetch just the ID, kind and content. The [optional workspace cache](docs/OPERATIONS.md#optional-workspace-cache) requires migration 0009. It keeps content in memory and checks current access, request limits and the snapshot generation in PostgreSQL on each hit. Each successful batch commits one audit event.
+
+| Client path | Changing IDs p50 / p95 ms | Same IDs p50 / p95 ms |
+| --- | ---: | ---: |
+| **MemShare Rust, embedded Axum** | **0.561 / 1.060** | **0.419 / 0.589** |
+| MemShare Rust SDK, HTTP | 1.204 / 3.171 | 0.526 / 1.152 |
+| MemShare Python, HTTP | 0.964 / 1.728 | 1.040 / 2.787 |
+| Mem0 2.2.1, 100 local `Memory.get` calls | 0.979 / 1.237 | 0.722 / 0.898 |
+| Direct embedded Qdrant, one batch | 1.011 / 2.001 | 0.354 / 0.454 |
+
+The [embedded Rust example](examples/embedded_content.rs) had **43% lower median latency for changing IDs and 42% lower for repeated IDs** than the tested Mem0 path. Over HTTP the Rust SDK led on repeated-ID p50 only. Direct Qdrant had the fastest repeated batch. The HTTP server used about 386 MiB RSS at startup with this fixture.
+
+This separate series used one worker, three trials and **100 timed calls** per pattern per trial. All MemShare requests hit the preloaded snapshot. Mem0 used embedded Qdrant. Each result was checked for ID, order, kind and content. These results cover known-ID reads and exclude cache misses, semantic retrieval and model calls. See [samples, methodology and reproduction steps](docs/RETRIEVAL_BENCHMARKS.md#compact-batch-comparison-with-mem0).
+
+## Authenticated writes at scale
+
+With **100,000 existing background memories** and four concurrent clients, median create latency fell from **49.63 ms to 2.42 ms** and throughput rose from **79 to 1,518 writes/s**. This historical test compares two MemShare builds on the same machine before the kind index in migration 0008. The service checks a locked usage counter instead of counting every live row for each create. Authentication, grants, idempotency, quota checks and audit writes remain enabled.
+
+| Background rows | Clients | Read p50 (ms) | Write p50 (ms) | Write p95 (ms) | Writes/s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 1 | 0.815 → 0.707 | 1.403 → 1.085 | 1.816 → 1.480 | 694 → 874 |
+| 0 | 4 | 1.293 → 1.230 | 3.162 → 2.554 | 4.108 → 3.811 | 1,206 → 1,500 |
+| 100,000 | 4 | 1.339 → 1.121 | 49.631 → 2.415 | 56.149 → 3.539 | 79 → 1,518 |
+
+Values show the median of three trials per build, each with 200 additional seed records. The largest repeated workload improved write p50 by **20.5×** and throughput by **19.1×**. Server RSS was essentially unchanged. See the [measurements and reproduction steps](docs/BENCHMARKS.md#memshare-quota-and-request-paths) and [upgrade instructions](docs/OPERATIONS.md) before applying migration 0007.
+
+A [single follow-up with one million background rows](docs/BENCHMARKS.md#one-million-background-rows) measured 273.00 → 2.61 ms write p50 with four clients. It used only 40 timed writes per build. These write comparisons cover two MemShare versions.
 
 ## Cross-project storage benchmark
 
@@ -75,7 +130,7 @@ How long does it take to fetch one known ID or save one new record? We ran five 
 
 | Integration path | Read p50 (ms) | Write p50 (ms) | Reads/s | Writes/s |
 | --- | ---: | ---: | ---: | ---: |
-| LLM-MemShare HTTP with agent credentials and audit writes | 1.301 | 3.303 | 2,111 | 1,150 |
+| LLM-MemShare 74de4ae HTTP with agent credentials and audit writes | 1.301 | 3.303 | 2,111 | 1,150 |
 | LangMem tool writes and LangGraph PostgreSQL key reads | 0.476 | 1.188 | 7,949 | 3,040 |
 | Letta 0.16.8 Python block manager with PostgreSQL | 8.458 | 13.851 | 428 | 279 |
 | Mem0 with embedded Qdrant, fixed test vectors and serialized writes | 0.135 | 3.956 | 26,815 | 934 |

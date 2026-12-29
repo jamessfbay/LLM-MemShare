@@ -2,7 +2,7 @@ use axum::{
     extract::{Request, State},
     http::{HeaderName, HeaderValue, StatusCode},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -18,7 +18,17 @@ use crate::{
     model::PrincipalContext,
 };
 
-type AuthenticatedRequest = (Uuid, Uuid, Uuid, String, bool, i64, i64, DateTime<Utc>);
+type AuthenticatedRequest = (
+    Uuid,
+    Uuid,
+    Uuid,
+    String,
+    bool,
+    i64,
+    i64,
+    DateTime<Utc>,
+    bool,
+);
 
 #[derive(Default)]
 pub struct Metrics {
@@ -28,6 +38,7 @@ pub struct Metrics {
     responses_5xx: AtomicU64,
     authentication_failures: AtomicU64,
     rate_limited: AtomicU64,
+    pub(crate) workspace_hits: AtomicU64,
 }
 
 impl Metrics {
@@ -68,7 +79,9 @@ impl Metrics {
                 "# TYPE memshare_authentication_failures_total counter\n",
                 "memshare_authentication_failures_total {}\n",
                 "# TYPE memshare_rate_limited_total counter\n",
-                "memshare_rate_limited_total {}\n"
+                "memshare_rate_limited_total {}\n",
+                "# TYPE memshare_workspace_batch_hits_total counter\n",
+                "memshare_workspace_batch_hits_total {}\n"
             ),
             self.requests.load(Ordering::Relaxed),
             self.responses_2xx.load(Ordering::Relaxed),
@@ -76,6 +89,7 @@ impl Metrics {
             self.responses_5xx.load(Ordering::Relaxed),
             self.authentication_failures.load(Ordering::Relaxed),
             self.rate_limited.load(Ordering::Relaxed),
+            self.workspace_hits.load(Ordering::Relaxed),
         )
     }
 }
@@ -85,6 +99,7 @@ pub struct AppState {
     pub pool: PgPool,
     pub metrics: Arc<Metrics>,
     pub public_base_url: Arc<str>,
+    pub(crate) cache: Option<Arc<crate::workspace_cache::WorkspaceCache>>,
 }
 
 impl AppState {
@@ -93,7 +108,21 @@ impl AppState {
             pool,
             metrics: Arc::new(Metrics::default()),
             public_base_url: Arc::from("http://127.0.0.1:8080"),
+            cache: None,
         }
+    }
+
+    pub async fn with_workspace_cache(
+        mut self,
+        tenant: Uuid,
+        workspace: Uuid,
+        mib: usize,
+    ) -> Result<Self, AppError> {
+        self.cache = Some(
+            crate::workspace_cache::WorkspaceCache::start(&self.pool, tenant, workspace, mib)
+                .await?,
+        );
+        Ok(self)
     }
 
     pub fn with_public_base_url(mut self, public_base_url: String) -> Self {
@@ -130,14 +159,34 @@ pub async fn authenticate(
             state.metrics.record_authentication_failure();
             AppError::unauthorized()
         })?;
-    let row: Option<AuthenticatedRequest> = sqlx::query_as(
-        "SELECT credential_id,tenant_id,principal_id,kind,rate_allowed,rate_limit,rate_remaining,rate_reset_at FROM memshare.authenticate_request($1)",
-    )
-    .bind(token_hash(token))
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(AppError::database)?;
-    let (credential_id, tenant_id, principal_id, kind, allowed, limit, remaining, reset_at) =
+    let hash = token_hash(token);
+    // Only speculate on bounded, ordinary JSON requests. The candidate stays
+    // pinned until the database has authenticated, authorized and audited it.
+    let candidate = if let Some(cache) = &state.cache {
+        cache.candidate(&mut request).await?
+    } else {
+        None
+    };
+    let row: Option<AuthenticatedRequest> = if let Some(batch) = &candidate {
+        sqlx::query_as(
+            "SELECT a.*,CASE WHEN a.rate_allowed AND a.tenant_id=$2 THEN
+                 memshare.audit_workspace_batch(a.tenant_id,a.principal_id,a.credential_id,a.kind,$3,$4,$5)
+                 ELSE false END FROM memshare.authenticate_request($1) a"
+        )
+        .bind(hash)
+        .bind(batch.tenant)
+        .bind(batch.workspace)
+        .bind(batch.epoch())
+        .bind(&request_id)
+        .fetch_optional(&state.pool)
+        .await?
+    } else {
+        sqlx::query_as("SELECT a.*,false FROM memshare.authenticate_request($1) a")
+            .bind(hash)
+            .fetch_optional(&state.pool)
+            .await?
+    };
+    let (credential_id, tenant_id, principal_id, kind, allowed, limit, remaining, reset_at, hit) =
         row.ok_or_else(|| {
             state.metrics.record_authentication_failure();
             AppError::unauthorized()
@@ -164,8 +213,17 @@ pub async fn authenticate(
         }
         return Err(AppError::rate_limited());
     }
-    request.extensions_mut().insert(principal.clone());
-    let mut response = next.run(request).await;
+    let mut response = if let Some(batch) = candidate.filter(|_| hit) {
+        state.metrics.workspace_hits.fetch_add(1, Ordering::Relaxed);
+        (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            batch.into_json(),
+        )
+            .into_response()
+    } else {
+        request.extensions_mut().insert(principal.clone());
+        next.run(request).await
+    };
     if response.status().is_client_error() || response.status().is_server_error() {
         let outcome = if response.status().is_server_error() {
             "failed"

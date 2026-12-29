@@ -4,6 +4,16 @@ All notable changes are documented here. The project follows Semantic Versioning
 
 ## Unreleased
 
+### Added
+
+- Filter memory pages by kind and read up to 100 known IDs in request order. Both the HTTP API and Rust client support full records and a compact content view.
+- Optionally preload non-expiring workspace content. Each cache hit requires a live PostgreSQL access check and a committed batch audit. The three-process verifier exercises invalidation after updates and deletions.
+- Compare five local retrieval integrations with MemShare using the [benchmark drivers and raw samples](docs/RETRIEVAL_BENCHMARKS.md).
+
+### Upgrade
+
+- Migrations 0007–0009 add transactional quota counters, a kind index and workspace cache invalidation. Drain writers for the counter backfill and review the [migration and cache settings](docs/OPERATIONS.md) before rollout. Preloading is disabled by default.
+
 ## [0.2.0] - 2026-10-29
 
 ### Added

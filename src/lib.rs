@@ -7,6 +7,7 @@ pub mod db;
 pub mod error;
 pub mod model;
 pub mod protocols;
+mod workspace_cache;
 
 pub use api::router;
 pub use client::{ClientError, MemShareClient};

@@ -20,6 +20,12 @@ enum Command {
     Serve {
         #[arg(long, env = "MEMSHARE_BIND")]
         bind: Option<SocketAddr>,
+        #[arg(long, env = "MEMSHARE_CACHE_TENANT", requires = "cache_workspace")]
+        cache_tenant: Option<uuid::Uuid>,
+        #[arg(long, env = "MEMSHARE_CACHE_WORKSPACE", requires = "cache_tenant")]
+        cache_workspace: Option<uuid::Uuid>,
+        #[arg(long, env = "MEMSHARE_CACHE_MIB", default_value_t = 64)]
+        cache_mib: usize,
     },
     Migrate,
     Bootstrap {
@@ -91,17 +97,27 @@ async fn main() -> anyhow::Result<()> {
                     .map_err(anyhow::Error::msg)?;
             println!("tenant_id={tenant_id}\nworkspace_id={workspace_id}\nprincipal_id={principal_id}\ntoken={token}");
         }
-        Command::Serve { bind } => {
+        Command::Serve {
+            bind,
+            cache_tenant,
+            cache_workspace,
+            cache_mib,
+        } => {
             db::verify_runtime_role(&pool)
                 .await
                 .map_err(anyhow::Error::msg)?;
             let bind = bind.unwrap_or(config.bind);
-            let listener = tokio::net::TcpListener::bind(bind).await?;
-            tracing::info!(%bind,"memshare listening");
             let public_base_url = config
                 .public_base_url
                 .unwrap_or_else(|| format!("http://{bind}"));
-            let state = AppState::new(pool).with_public_base_url(public_base_url);
+            let mut state = AppState::new(pool).with_public_base_url(public_base_url);
+            if let (Some(tenant), Some(workspace)) = (cache_tenant, cache_workspace) {
+                state = state
+                    .with_workspace_cache(tenant, workspace, cache_mib)
+                    .await?;
+            }
+            let listener = tokio::net::TcpListener::bind(bind).await?;
+            tracing::info!(%bind,"memshare listening");
             axum::serve(listener, router(state))
                 .with_graceful_shutdown(shutdown())
                 .await?;

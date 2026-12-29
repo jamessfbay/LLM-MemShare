@@ -5,9 +5,10 @@ use uuid::Uuid;
 use crate::{
     adapters::{AnthropicToolUse, OpenAiFunctionCall},
     model::{
-        ClaimHandoffRequest, CompleteHandoffRequest, CreateHandoffRequest, CreateMemoryRequest,
-        CursorListResponse, HandoffListResponse, HandoffResponse, MemoryResponse, StatusResponse,
-        TransitionHandoffRequest, UpdateMemoryRequest,
+        BatchReadRequest, ClaimHandoffRequest, CompleteHandoffRequest, CreateHandoffRequest,
+        CreateMemoryRequest, CursorListResponse, HandoffListResponse, HandoffResponse,
+        ListResponse, MemoryContent, MemoryResponse, StatusResponse, TransitionHandoffRequest,
+        UpdateMemoryRequest,
     },
 };
 
@@ -45,6 +46,7 @@ struct ErrorBody {
 
 #[derive(Serialize)]
 struct MemoryListQuery<'a> {
+    kind: Option<&'a str>,
     q: Option<&'a str>,
     limit: Option<i64>,
     cursor: Option<&'a str>,
@@ -96,13 +98,49 @@ impl MemShareClient {
         limit: Option<i64>,
         cursor: Option<&str>,
     ) -> Result<CursorListResponse<MemoryResponse>, ClientError> {
+        self.list_memories_filtered(None, query, limit, cursor)
+            .await
+    }
+
+    pub async fn list_memories_filtered(
+        &self,
+        kind: Option<&str>,
+        query: Option<&str>,
+        limit: Option<i64>,
+        cursor: Option<&str>,
+    ) -> Result<CursorListResponse<MemoryResponse>, ClientError> {
         self.send(
             self.request(Method::GET, "v1/memories")?
                 .query(&MemoryListQuery {
+                    kind,
                     q: query,
                     limit,
                     cursor,
                 }),
+        )
+        .await
+    }
+
+    /// Read up to 100 distinct IDs in input order, omitting unavailable rows.
+    pub async fn batch_read_memories(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<ListResponse<MemoryResponse>, ClientError> {
+        self.send(
+            self.request(Method::POST, "v1/memories/batch-read")?
+                .json(&BatchReadRequest { ids: ids.to_vec() }),
+        )
+        .await
+    }
+
+    /// Read only the ID, kind and content of each visible memory.
+    pub async fn batch_read_content(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<ListResponse<MemoryContent>, ClientError> {
+        self.send(
+            self.request(Method::POST, "v1/memories/batch-read?view=content")?
+                .json(&BatchReadRequest { ids: ids.to_vec() }),
         )
         .await
     }
@@ -300,6 +338,28 @@ mod tests {
     }
 
     async fn mock_memory_api(request: Request) -> axum::response::Response {
+        if request.uri().path() == "/prefix/v1/memories/batch-read" {
+            let view = request.uri().query().map(str::to_owned);
+            assert_eq!(request.method(), Method::POST);
+            assert_eq!(request.headers()["authorization"], "Bearer test-token");
+            let body: Value =
+                serde_json::from_slice(&to_bytes(request.into_body(), 100_000).await.unwrap())
+                    .unwrap();
+            assert_eq!(body, json!({"ids":[Uuid::nil()]}));
+            if let Some(view) = view {
+                assert_eq!(view, "view=content");
+                return Json(json!({"items":[{"id":Uuid::nil(),"kind":"fact","content":"hello"}]}))
+                    .into_response();
+            }
+            return Json(json!({"items":[]})).into_response();
+        }
+        if request.method() == Method::GET {
+            assert_eq!(
+                request.uri().query().unwrap(),
+                "kind=fact&q=hello&limit=5&cursor=abc"
+            );
+            return Json(json!({"items":[],"next_cursor":null})).into_response();
+        }
         assert_eq!(request.method(), axum::http::Method::POST);
         assert_eq!(request.uri().path(), "/prefix/v1/memories");
         assert_eq!(
@@ -369,6 +429,27 @@ mod tests {
         };
 
         let created = client.create_memory("created", &body).await.unwrap();
+        assert_eq!(
+            client
+                .batch_read_content(&[Uuid::nil()])
+                .await
+                .unwrap()
+                .items[0]
+                .content,
+            "hello"
+        );
+        assert!(client
+            .batch_read_memories(&[Uuid::nil()])
+            .await
+            .unwrap()
+            .items
+            .is_empty());
+        assert!(client
+            .list_memories_filtered(Some("fact"), Some("hello"), Some(5), Some("abc"))
+            .await
+            .unwrap()
+            .items
+            .is_empty());
         assert_eq!(created.content, "client contract");
         match client.create_memory("limited", &body).await.unwrap_err() {
             ClientError::Api {

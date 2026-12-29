@@ -141,7 +141,20 @@ pub struct MemoryResponse {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchReadRequest {
+    pub ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize, sqlx::FromRow)]
+pub struct MemoryContent {
+    pub id: Uuid,
+    pub kind: String,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ListResponse<T> {
     pub items: Vec<T>,
 }

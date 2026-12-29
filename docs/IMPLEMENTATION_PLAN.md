@@ -27,8 +27,8 @@ Proposals/review, hard deletion, context bundles, external SDKs for other langua
 | Rust service and configuration | Implemented | `cargo check`, Clippy, unit tests | Configuration matrix and graceful failure tests |
 | Tenant schema and RLS | Implemented beta foundation | Embedded migrations and non-owner PostgreSQL tests | Full relation/action catalog audit and legacy fixture |
 | Credentials, agents, and grants | Implemented beta foundation | HTTP create/rotate/grant/revoke plus lifecycle/concurrency journey | Expiration and ownership-transfer matrix |
-| Memory CRUD and search | Implemented beta foundation | HTTP CRUD, stable list cursors, and authorized history | Policy matrix, byte limits, and load baseline |
-| Idempotency and versions | Implemented beta foundation | Advisory-key serialization, row-locked writes, and lifecycle races | Wider deterministic retry/revocation barriers |
+| Memory CRUD and search | Implemented beta foundation | HTTP CRUD, kind filters, stable cursors, authorized history, ordered batches and optional workspace preloading | Wider policy matrix, byte limits and mixed-workload capacity tests |
+| Idempotency and versions | Implemented beta foundation | Transactional key reservation, row-locked writes, and lifecycle races | Wider deterministic retry/revocation barriers |
 | Operational controls | Implemented beta foundation | Row quotas, request windows, admin queries, audit-chain verification, and process metrics | Persistent observability, measured capacity, retention, and recovery |
 | Deployment | Implemented beta foundation | Non-root image, role-separated Compose, readiness, and native three-process verification | Upgrade, restore, failover, and rollback exercises |
 | Handoffs and review | Implemented handoff core | Directed grant plus list/create/read/lease/release/complete and membership-removal integration journey | Proposal/review locking and expanded races |

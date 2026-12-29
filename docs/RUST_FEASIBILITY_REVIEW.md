@@ -90,7 +90,7 @@ Required next tests after the beta foundation:
 | Credential lookup | Database unavailable | No | Database error normalization | Stable 500; token omitted from logs |
 | Tenant transaction | Pooled connection retains old context | Partial | Transaction-local settings | Commit reuse covered; rollback/error/cancellation pending |
 | Grant read | Revoke races an authorized operation | Partial | Sorted locks and documented in-flight semantics | Lifecycle races covered; wider revocation snapshot matrix pending |
-| Memory create | Concurrent duplicate idempotency key | No | Advisory lock and hash conflict | Existing result or 409 |
+| Memory create | Concurrent duplicate idempotency key | No | Unique key reservation and request hash check | Existing result or 409 |
 | Memory update | Stale or concurrent version | Yes | Row lock, explicit comparison and affected-row check | Three-instance race yields one 200 and one 409 |
 | Migration | Partial DDL or incompatible legacy row | Clean install | Operator error | Command fails; recovery test pending |
 | RLS | Service runs as owner or privileged role | Yes | Three Compose roles and startup privilege audit | Startup fails closed |

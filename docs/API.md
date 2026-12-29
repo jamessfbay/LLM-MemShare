@@ -45,7 +45,8 @@ Every accepted bearer credential is counted in a database-clock, per-credential 
 | `DELETE /v1/grants/{grant_id}` | Grant issuer | Revokes the grant. |
 | `DELETE /v1/credentials/{credential_id}` | Owner of the agent principal | Revokes the credential. |
 | `POST /v1/memories` | Authorized principal | Creates a memory; requires `Idempotency-Key`. |
-| `GET /v1/memories?q=&limit=&cursor=` | Authorized principal | Lists authorized, non-expired memories with descending update-order cursor pagination; limit is 1–100. |
+| `GET /v1/memories?kind=&q=&limit=&cursor=` | Authorized principal | Lists visible memories by descending update time and ID. Omit unused filters. Limit is 1–100. |
+| `POST /v1/memories/batch-read` | Authorized principal | Reads 1–100 distinct IDs in request order and omits unavailable rows. |
 | `GET /v1/memories/{memory_id}` | Principal with `read` authority | Returns one authorized memory or 404. |
 | `GET /v1/memories/{memory_id}/versions?limit=&cursor=` | Principal with current `read` authority | Lists stored prior versions in descending version order. |
 | `PATCH /v1/memories/{memory_id}` | Principal with `write` authority | Updates content using the required current `version`. |
@@ -136,6 +137,34 @@ Create a memory:
 Supported scopes are `private`, `workspace`, `project`, and `agent`. Supported kinds are `preference`, `fact`, `experience`, `task_state`, and `unverified`. Content is limited to 50,000 bytes and client source metadata to 16 KiB. The server wraps client source data with verified actor provenance.
 
 Create idempotency keys are scoped to tenant, principal, and operation for 24 hours. Repeating the same live key and canonical request returns the current authorized result; using a live key with different input returns 409. An expired key can be reused and produces a new resource. Updates and deletions use optimistic versions and row locks to serialize concurrent writers.
+
+### Retrieve related memories
+
+Use `GET /v1/memories?kind=task_state&limit=10` for the latest visible task states. The optional `kind` parameter accepts exactly one of the five creation kinds above. Empty or unknown values return 400. Add `q` to require a case-insensitive literal substring of the content. Keep both filters unchanged when following a cursor. The Rust client exposes `list_memories_filtered(kind, query, limit, cursor)` and retains `list_memories` for callers that omit kind.
+
+When a handoff already supplies IDs, send one read-only request with a bearer credential and JSON body. No idempotency key is needed.
+
+```http
+POST /v1/memories/batch-read HTTP/1.1
+Authorization: Bearer <credential>
+Content-Type: application/json
+
+{"ids":["1f0d1b1b-ea4a-4b8b-b20c-5233b18ef120","4eb032ac-ee0a-4168-a63b-605163f670da"]}
+```
+
+The response contains `items` in input order. A missing, expired, deleted, foreign or unauthorized ID contributes no item. Match by ID when partial results are possible. A fully hidden set returns 200 with `{"items":[]}`. Empty, duplicate and oversized lists return 400. The Rust client method is `batch_read_memories(&ids)`.
+
+Use `POST /v1/memories/batch-read?view=content` or Rust `batch_read_content(&ids)` when the caller only needs `id`, `kind` and `content`. The default view and `view=full` include provenance, version and timestamps. Both views use the same visibility rules, ordering and request limits. Unknown views return 400.
+
+```json
+{"items":[{"id":"1f0d1b1b-ea4a-4b8b-b20c-5233b18ef120","kind":"fact","content":"Use the west region."}]}
+```
+
+Each batch consumes one request-window unit and generates one `memory.batch_read` audit event without individual target IDs. Use single-record GETs when per-record audit events are required. Limit batch sizes at the caller if records are large.
+
+### In-process Rust use
+
+An application running the Rust API in its own process can use the [embedded example](../examples/embedded_content.rs). Initialize a non-owner pool with `db::connect`, verify it with `db::verify_runtime_role`, then create one `AppState` and reuse its router. With Tower 0.5 and the `util` feature, `router.clone().oneshot(request)` runs the same authentication middleware and audit checks as a network request. Supply the caller's bearer credential on every request. Only trusted service processes should have the runtime database URL. Remote agents should use the HTTP API.
 
 ## Handoff contract
 

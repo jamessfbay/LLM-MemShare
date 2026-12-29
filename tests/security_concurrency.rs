@@ -93,6 +93,75 @@ async fn insert_actor(
     }
 }
 
+async fn check_quota_race(
+    app: &axum::Router,
+    owner: &PgPool,
+    actor: &Actor,
+    tenant: Uuid,
+    workspace: Uuid,
+) {
+    sqlx::query("UPDATE memshare.tenant_limits SET max_memories=1 WHERE tenant_id=$1")
+        .bind(tenant)
+        .execute(owner)
+        .await
+        .unwrap();
+    let create = |key: &'static str| {
+        let mut req = request(
+            "POST",
+            "/v1/memories",
+            &actor.token,
+            Some(json!({
+                "workspace_id":workspace,"scope":"workspace","scope_id":workspace,
+                "content":"last available slot","kind":"fact"
+            })),
+        );
+        req.headers_mut()
+            .insert("idempotency-key", key.parse().unwrap());
+        app.clone().oneshot(req)
+    };
+    let (a, b) = tokio::join!(create("slot-a"), create("slot-b"));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let (winner, rejected, retry) = if a.status() == StatusCode::CREATED {
+        (a, b, "slot-b")
+    } else {
+        (b, a, "slot-a")
+    };
+    assert_eq!(winner.status(), StatusCode::CREATED);
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        response_json(rejected).await["error"]["code"],
+        "quota_exceeded"
+    );
+    let id = response_json(winner).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let deleted = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/v1/memories/{id}?version=1"),
+            &actor.token,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+
+    // Both retries must see the same result, even when the first attempt
+    // failed after reserving this key and the winning retry fills the quota.
+    let (a, b) = tokio::join!(create(retry), create(retry));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let mut statuses = [a.status(), b.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CREATED]);
+    assert_eq!(response_json(a).await["id"], response_json(b).await["id"]);
+    let used: i64 = sqlx::query_scalar(
+        "UPDATE memshare.tenant_limits SET max_memories=100000 WHERE tenant_id=$1 RETURNING used_memories"
+    ).bind(tenant).fetch_one(owner).await.unwrap();
+    assert_eq!(used, 1);
+}
+
 #[tokio::test]
 async fn sorted_grant_locks_database_clock_leases_and_pool_reuse_are_safe() {
     let _ = tracing_subscriber::fmt()
@@ -199,6 +268,28 @@ async fn sorted_grant_locks_database_clock_leases_and_pool_reuse_are_safe() {
         .await
         .unwrap();
     assert_eq!(ready.status(), StatusCode::OK);
+    for (path, expected) in [
+        (
+            "/v1/openapi.json",
+            include_str!("../contracts/openapi-v1.json"),
+        ),
+        (
+            "/v1/tool-contracts/handoff",
+            include_str!("../contracts/handoff-tools-v1.json"),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request("GET", path, "", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(
+            response_json(response).await,
+            serde_json::from_str::<Value>(expected).unwrap()
+        );
+    }
     let card = app
         .clone()
         .oneshot(
@@ -301,6 +392,7 @@ async fn sorted_grant_locks_database_clock_leases_and_pool_reuse_are_safe() {
         .await
         .unwrap();
 
+    check_quota_race(&app, &owner_pool, &user_a, tenant_id, workspace_id).await;
     let credentials = app
         .clone()
         .oneshot(request(
@@ -858,6 +950,21 @@ async fn sorted_grant_locks_database_clock_leases_and_pool_reuse_are_safe() {
         .await
         .unwrap();
     assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+
+    let mut verify = runtime_pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('memshare.tenant_id',$1,true)")
+        .bind(tenant_id.to_string())
+        .execute(&mut *verify)
+        .await
+        .unwrap();
+    let accurate: bool = sqlx::query_scalar(
+        r#"SELECT used_principals = (SELECT count(*) FROM memshare.principals)
+              AND used_memories = (SELECT count(*) FROM memshare.memories WHERE deleted_at IS NULL)
+              AND used_handoffs = (SELECT count(*) FROM memshare.handoffs WHERE status IN ('queued','claimed'))
+           FROM memshare.tenant_limits WHERE tenant_id=$1"#
+    ).bind(tenant_id).fetch_one(&mut *verify).await.unwrap();
+    assert!(accurate);
+    verify.commit().await.unwrap();
 
     runtime_pool.close().await;
     single_connection_pool.close().await;

@@ -188,12 +188,113 @@ async fn tenant_isolation_grant_and_revocation_flow() {
         .connect_with(test_options.clone())
         .await
         .expect("connect test database");
-    migrate(&admin_pool).await.expect("migrate test database");
+    let mut previous = sqlx::migrate!();
+    previous
+        .migrations
+        .to_mut()
+        .retain(|migration| migration.version <= 6);
+    previous.run(&admin_pool).await.expect("migrate to 0006");
     let a = fixture(&admin_pool, "tenant-a").await;
     let member = workspace_member_fixture(&admin_pool, &a).await;
     let b = fixture(&admin_pool, "tenant-b").await;
     let (pool, runtime_role) = runtime_pool(test_options, &admin_pool).await;
+    assert!(verify_runtime_role(&pool).await.is_err());
+    let mut seed = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('memshare.tenant_id',$1,true)")
+        .bind(b.tenant_id.to_string())
+        .execute(&mut *seed)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"INSERT INTO memshare.memories
+            (tenant_id,id,workspace_id,scope,scope_id,creator_principal_id,kind,content,deleted_at,expires_at)
+           SELECT $1,gen_random_uuid(),$2,'workspace',$2,$3,'fact','migration fixture',
+                  CASE WHEN n=1 THEN now() END,CASE WHEN n=2 THEN now()-interval '1 day' END
+           FROM generate_series(1,3) n"#
+    ).bind(b.tenant_id).bind(b.workspace_id).bind(b.principal_id)
+        .execute(&mut *seed).await.unwrap();
+    seed.commit().await.unwrap();
+    migrate(&admin_pool)
+        .await
+        .expect("upgrade populated database");
     assert!(verify_runtime_role(&pool).await.is_ok());
+    for (tenant, expected) in [(a.tenant_id, (2_i64, 0_i64)), (b.tenant_id, (1, 2))] {
+        let actual: (i64, i64) = sqlx::query_as(
+            "SELECT used_principals,used_memories FROM memshare.tenant_limits WHERE tenant_id=$1",
+        )
+        .bind(tenant)
+        .fetch_one(&admin_pool)
+        .await
+        .unwrap();
+        assert_eq!(actual, expected);
+    }
+    let cached_b = router(
+        AppState::new(pool.clone())
+            .with_workspace_cache(b.tenant_id, b.workspace_id, 1)
+            .await
+            .unwrap(),
+    );
+    let b_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM memshare.memories WHERE tenant_id=$1 ORDER BY id")
+            .bind(b.tenant_id)
+            .fetch_all(&admin_pool)
+            .await
+            .unwrap();
+    let b_compact = |ids: Value| {
+        cached_b.clone().oneshot(request(
+            "POST",
+            "/v1/memories/batch-read?view=content".into(),
+            &b.token,
+            Some(json!({"ids":ids})),
+        ))
+    };
+    let b_visible = response_json(b_compact(json!(b_ids)).await.unwrap()).await;
+    assert_eq!(b_visible["items"].as_array().unwrap().len(), 1);
+    let live_id = &b_visible["items"][0]["id"];
+    let live_ids = json!([live_id]);
+    assert_eq!(
+        response_json(b_compact(live_ids.clone()).await.unwrap()).await,
+        b_visible
+    );
+    // Even a fully cached response depends on a successful audit write.
+    sqlx::query(&format!(
+        "REVOKE INSERT ON memshare.audit_events FROM {runtime_role}"
+    ))
+    .execute(&admin_pool)
+    .await
+    .unwrap();
+    let rejected = b_compact(live_ids.clone()).await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(response_json(rejected).await.get("items").is_none());
+    sqlx::query(&format!(
+        "GRANT INSERT ON memshare.audit_events TO {runtime_role}"
+    ))
+    .execute(&admin_pool)
+    .await
+    .unwrap();
+    let mut cleanup = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('memshare.tenant_id',$1,true)")
+        .bind(b.tenant_id.to_string())
+        .execute(&mut *cleanup)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM memshare.memories WHERE tenant_id=$1")
+        .bind(b.tenant_id)
+        .execute(&mut *cleanup)
+        .await
+        .unwrap();
+    let used: i64 =
+        sqlx::query_scalar("SELECT used_memories FROM memshare.tenant_limits WHERE tenant_id=$1")
+            .bind(b.tenant_id)
+            .fetch_one(&mut *cleanup)
+            .await
+            .unwrap();
+    assert_eq!(used, 0);
+    cleanup.commit().await.unwrap();
+    assert_eq!(
+        response_json(b_compact(live_ids).await.unwrap()).await["items"],
+        json!([])
+    );
     assert!(verify_runtime_role(&admin_pool).await.is_err());
     let app = router(AppState::new(pool.clone()));
 
@@ -620,6 +721,86 @@ async fn tenant_isolation_grant_and_revocation_flow() {
         .as_str()
         .unwrap()
         .to_owned();
+    let state = AppState::new(pool.clone())
+        .with_workspace_cache(a.tenant_id, managed_workspace_id.parse().unwrap(), 1)
+        .await
+        .unwrap();
+    let metrics = state.metrics.clone();
+    let cached = router(state);
+    let compact = |token: &str, ids: Value| {
+        cached.clone().oneshot(request(
+            "POST",
+            "/v1/memories/batch-read?view=content".into(),
+            token,
+            Some(json!({"ids":ids})),
+        ))
+    };
+    let keys = json!([managed_memory_id]);
+    let hit = compact(rotated_service_token, keys.clone()).await.unwrap();
+    assert_eq!(hit.status(), StatusCode::OK);
+    assert!(hit.headers().contains_key("x-ratelimit-remaining"));
+    let projected =
+        json!([{"id":managed_memory_id,"kind":"fact","content":"Membership removal regression"}]);
+    assert_eq!(response_json(hit).await["items"], projected);
+    // A matching cache key must not bypass the credential request window.
+    sqlx::query("UPDATE memshare.tenant_limits SET requests_per_minute=1 WHERE tenant_id=$1")
+        .bind(a.tenant_id)
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    // Two retries guarantee one denial even if the minute rolls over.
+    let mut initial_hits = 1;
+    for _ in 0..2 {
+        let status = compact(rotated_service_token, keys.clone())
+            .await
+            .unwrap()
+            .status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            break;
+        }
+        assert_eq!(status, StatusCode::OK);
+        initial_hits += 1;
+    }
+    assert!(initial_hits <= 2, "cache hit bypassed rate limit");
+    sqlx::query("UPDATE memshare.tenant_limits SET requests_per_minute=6000 WHERE tenant_id=$1")
+        .bind(a.tenant_id)
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE memshare.grants SET expires_at=now()-interval '1 minute' WHERE tenant_id=$1 AND id=$2")
+        .bind(a.tenant_id).bind(Uuid::parse_str(&managed_grant_id).unwrap()).execute(&admin_pool).await.unwrap();
+    assert_eq!(
+        response_json(compact(rotated_service_token, keys.clone()).await.unwrap()).await["items"],
+        json!([])
+    );
+    sqlx::query("UPDATE memshare.grants SET expires_at=NULL WHERE tenant_id=$1 AND id=$2")
+        .bind(a.tenant_id)
+        .bind(Uuid::parse_str(&managed_grant_id).unwrap())
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        response_json(compact(&b.token, keys.clone()).await.unwrap()).await["items"],
+        json!([])
+    );
+    assert_eq!(
+        compact("bogus", keys.clone()).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        compact(&a.token, json!([managed_memory_id, managed_memory_id]))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mixed = compact(&a.token, json!([Uuid::new_v4(), managed_memory_id]))
+        .await
+        .unwrap();
+    assert_eq!(response_json(mixed).await["items"], projected);
+    assert!(metrics.render().contains(&format!(
+        "memshare_workspace_batch_hits_total {initial_hits}\n"
+    )));
     assert_eq!(
         app.clone()
             .oneshot(request(
@@ -668,6 +849,10 @@ async fn tenant_isolation_grant_and_revocation_flow() {
     .await
     .unwrap();
     assert!(managed_grant_revoked);
+    assert_eq!(
+        response_json(compact(rotated_service_token, keys.clone()).await.unwrap()).await["items"],
+        json!([])
+    );
     let mut restore_stale_grant = admin_pool.begin().await.unwrap();
     sqlx::query("SELECT set_config('memshare.tenant_id',$1,true),set_config('memshare.principal_id',$2,true)")
         .bind(a.tenant_id.to_string())
@@ -682,6 +867,31 @@ async fn tenant_isolation_grant_and_revocation_flow() {
         .await
         .unwrap();
     restore_stale_grant.commit().await.unwrap();
+    assert_eq!(
+        response_json(compact(rotated_service_token, keys.clone()).await.unwrap()).await["items"],
+        json!([])
+    );
+    assert_eq!(
+        response_json(compact(&a.token, keys.clone()).await.unwrap()).await["items"],
+        projected
+    );
+    assert!(metrics.render().contains(&format!(
+        "memshare_workspace_batch_hits_total {}\n",
+        initial_hits + 1
+    )));
+    // An out-of-process TTL change must invalidate even a preloaded non-expiring row.
+    sqlx::query("UPDATE memshare.memories SET expires_at=now()-interval '1 second' WHERE tenant_id=$1 AND id=$2")
+        .bind(a.tenant_id).bind(Uuid::parse_str(&managed_memory_id).unwrap()).execute(&admin_pool).await.unwrap();
+    assert_eq!(
+        response_json(compact(&a.token, keys.clone()).await.unwrap()).await["items"],
+        json!([])
+    );
+    sqlx::query("UPDATE memshare.memories SET expires_at=NULL WHERE tenant_id=$1 AND id=$2")
+        .bind(a.tenant_id)
+        .bind(Uuid::parse_str(&managed_memory_id).unwrap())
+        .execute(&admin_pool)
+        .await
+        .unwrap();
     assert_eq!(
         app.clone()
             .oneshot(request(
@@ -917,8 +1127,8 @@ async fn tenant_isolation_grant_and_revocation_flow() {
         .unwrap();
     assert_eq!(updated.status(), StatusCode::OK);
     assert_eq!(response_json(updated).await["version"], 2);
-    // Exercise the four cached query shapes and ordering across a cursor.
-    for filter in ["", "&q=tENant%20A"] {
+    // Exercise every combination of optional filters with and without cursors.
+    for filter in ["", "&q=tENant%20A", "&kind=fact", "&kind=fact&q=tENant%20A"] {
         let path = format!("/v1/memories?limit=1{filter}");
         let first = app
             .clone()
@@ -941,6 +1151,54 @@ async fn tenant_isolation_grant_and_revocation_flow() {
             .unwrap();
         assert_eq!(next.status(), StatusCode::OK);
         assert_eq!(response_json(next).await["items"][0]["id"], reused["id"]);
+    }
+    for (kind, status) in [
+        ("experience", StatusCode::OK),
+        ("unknown", StatusCode::BAD_REQUEST),
+    ] {
+        let result = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                format!("/v1/memories?kind={kind}&q=tenant"),
+                &a.token,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result.status(), status);
+        if status == StatusCode::OK {
+            assert_eq!(response_json(result).await["items"], json!([]));
+        }
+    }
+    let batch = |token: &str, ids: Value| {
+        app.clone().oneshot(request(
+            "POST",
+            "/v1/memories/batch-read".into(),
+            token,
+            Some(json!({"ids":ids})),
+        ))
+    };
+    let ids = json!([reused["id"], Uuid::new_v4(), memory_id]);
+    let result = batch(&a.token, ids.clone()).await.unwrap();
+    assert_eq!(result.status(), StatusCode::OK);
+    let body = response_json(result).await;
+    assert_eq!(body["items"].as_array().unwrap().len(), 2);
+    assert_eq!(body["items"][0]["id"], reused["id"]);
+    assert_eq!(body["items"][1]["id"], memory_id);
+    assert_eq!(body["items"][1]["version"], 2);
+    let hidden = batch(&b.token, ids).await.unwrap();
+    assert_eq!(hidden.status(), StatusCode::OK);
+    assert_eq!(response_json(hidden).await["items"], json!([]));
+    for invalid in [
+        json!([]),
+        json!([memory_id, memory_id]),
+        json!((0..101).map(|_| Uuid::new_v4()).collect::<Vec<_>>()),
+    ] {
+        assert_eq!(
+            batch(&a.token, invalid).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
     }
     let stale = app
         .clone()
@@ -1099,6 +1357,11 @@ async fn tenant_isolation_grant_and_revocation_flow() {
         .await
         .unwrap();
     assert_eq!(before_grant.status(), StatusCode::NOT_FOUND);
+    let read_agent_batch = || batch(agent_token, json!([memory_id, workspace_memory_id]));
+    assert_eq!(
+        response_json(read_agent_batch().await.unwrap()).await["items"],
+        json!([])
+    );
 
     let grant = app
         .clone()
@@ -1132,6 +1395,9 @@ async fn tenant_isolation_grant_and_revocation_flow() {
         .await
         .unwrap();
     assert_eq!(allowed.status(), StatusCode::OK);
+    let visible = response_json(read_agent_batch().await.unwrap()).await;
+    assert_eq!(visible["items"].as_array().unwrap().len(), 1);
+    assert_eq!(visible["items"][0]["id"], memory_id);
 
     let revoked = app
         .clone()
@@ -1155,6 +1421,10 @@ async fn tenant_isolation_grant_and_revocation_flow() {
         .await
         .unwrap();
     assert_eq!(after_revoke.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response_json(read_agent_batch().await.unwrap()).await["items"],
+        json!([])
+    );
 
     let source_agent_response = app
         .clone()
@@ -1527,6 +1797,43 @@ async fn tenant_isolation_grant_and_revocation_flow() {
         .unwrap();
     assert_eq!(cancelled.status(), StatusCode::OK);
     assert_eq!(response_json(cancelled).await["status"], "cancelled");
+    let used: i64 =
+        sqlx::query_scalar("SELECT used_handoffs FROM memshare.tenant_limits WHERE tenant_id=$1")
+            .bind(a.tenant_id)
+            .fetch_one(&admin_pool)
+            .await
+            .unwrap();
+    assert_eq!(used, 1, "completed and cancelled handoffs release capacity");
+
+    let mut cursor = String::new();
+    for status in ["cancelled", "queued", "completed"] {
+        let page = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                format!("/v1/handoffs?direction=all&limit=1{cursor}"),
+                target_agent_token,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let body = response_json(page).await;
+        assert_eq!(body["items"][0]["status"], status);
+        cursor = format!("&cursor={}", body["next_cursor"].as_str().unwrap());
+        let filtered = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                format!("/v1/handoffs?direction=inbox&limit=1&status={status}{cursor}"),
+                target_agent_token,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(filtered.status(), StatusCode::OK);
+        assert_eq!(response_json(filtered).await["items"], json!([]));
+    }
 
     // Three tasks share the same reference. Deduplication must not change
     // per-task omission counts or share the sender's visibility with the target.
@@ -1643,6 +1950,10 @@ async fn tenant_isolation_grant_and_revocation_flow() {
         .await
         .unwrap();
     assert_eq!(deleted.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(batch(&a.token, json!([memory_id])).await.unwrap()).await["items"],
+        json!([])
+    );
     let after_delete = app
         .oneshot(request(
             "GET",

@@ -59,14 +59,23 @@ psql "$OWNER_URL" -v ON_ERROR_STOP=1 \
 
 bootstrap_output="$(MEMSHARE_DATABASE_URL="$OWNER_URL" MEMSHARE_BOOTSTRAP_TOKEN="$TOKEN_A" "$BINARY" bootstrap --tenant tenant-a --workspace main --user owner-a)"
 workspace_a="$(printf '%s\n' "$bootstrap_output" | sed -n 's/^workspace_id=//p')"
+tenant_a="$(printf '%s\n' "$bootstrap_output" | sed -n 's/^tenant_id=//p')"
 principal_a="$(printf '%s\n' "$bootstrap_output" | sed -n 's/^principal_id=//p')"
 tenant_b_output="$(MEMSHARE_DATABASE_URL="$OWNER_URL" "$BINARY" provision-tenant --tenant tenant-b --workspace main --user owner-b)"
 token_b="$(printf '%s\n' "$tenant_b_output" | sed -n 's/^token=//p')"
 [[ -n "$workspace_a" && -n "$principal_a" && -n "$token_b" ]] || { echo "tenant provisioning failed" >&2; exit 1; }
 
+shared_id="$(psql "$OWNER_URL" -XqAtw -v ON_ERROR_STOP=1 -c "
+  SET memshare.tenant_id = '$tenant_a';
+  INSERT INTO memshare.memories(tenant_id,id,workspace_id,scope,scope_id,creator_principal_id,kind,content)
+  VALUES ('$tenant_a',gen_random_uuid(),'$workspace_a','workspace','$workspace_a','$principal_a','task_state','before')
+  RETURNING id")"
+shared_batch="$(jq -cn --arg id "$shared_id" '{ids:[$id]}')"
+
 for port in "$PORT_1" "$PORT_2" "$PORT_3"; do
   MEMSHARE_DATABASE_URL="$RUNTIME_URL" MEMSHARE_BIND="127.0.0.1:$port" \
     MEMSHARE_PUBLIC_BASE_URL="http://127.0.0.1:$port" \
+    MEMSHARE_CACHE_TENANT="$tenant_a" MEMSHARE_CACHE_WORKSPACE="$workspace_a" \
     "$BINARY" serve >"$TEMP_DIR/$port.log" 2>&1 &
   PIDS+=("$!")
 done
@@ -94,10 +103,40 @@ memory_id="$(jq -r '.id' "$TEMP_DIR/create.json")"
 replay_status="$(curl -sS -o "$TEMP_DIR/replay.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT_2/v1/memories" -H "Authorization: Bearer $TOKEN_A" -H 'Content-Type: application/json' -H 'Idempotency-Key: multi-process-memory' -d "$memory_body")"
 [[ "$replay_status" == 200 && "$(jq -r '.id' "$TEMP_DIR/replay.json")" == "$memory_id" ]] || { echo "cross-process idempotency failed" >&2; exit 1; }
 
-list_status="$(curl -sS -o "$TEMP_DIR/list.json" -w '%{http_code}' "http://127.0.0.1:$PORT_3/v1/memories?limit=1" -H "Authorization: Bearer $TOKEN_A")"
+list_status="$(curl -sS -o "$TEMP_DIR/list.json" -w '%{http_code}' "http://127.0.0.1:$PORT_3/v1/memories?kind=fact&limit=1" -H "Authorization: Bearer $TOKEN_A")"
 [[ "$list_status" == 200 && "$(jq -r '.items[0].id' "$TEMP_DIR/list.json")" == "$memory_id" ]] || { echo "cross-process read failed" >&2; exit 1; }
 cross_tenant_status="$(curl -sS -o "$TEMP_DIR/cross-tenant.json" -w '%{http_code}' "http://127.0.0.1:$PORT_2/v1/memories/$memory_id" -H "Authorization: Bearer $token_b")"
 [[ "$cross_tenant_status" == 404 ]] || { echo "cross-tenant isolation failed" >&2; exit 1; }
+batch_body="$(jq -cn --arg id "$memory_id" '{ids:[$id]}')"
+for audience in owner other; do
+  auth="$TOKEN_A"
+  expected=1
+  if [[ "$audience" == other ]]; then
+    auth="$token_b"
+    expected=0
+  fi
+  curl --fail-with-body -sS "http://127.0.0.1:$PORT_3/v1/memories/batch-read" \
+    -H "Authorization: Bearer $auth" -H 'Content-Type: application/json' -d "$batch_body" \
+    | jq -e --arg id "$memory_id" --argjson expected "$expected" \
+      '(.items | length) == $expected and ($expected == 0 or .items[0].id == $id)' >/dev/null
+done
+
+read_shared_content() {
+  curl --fail-with-body -sS "http://127.0.0.1:$1/v1/memories/batch-read?view=content" \
+    -H "Authorization: Bearer $TOKEN_A" -H 'Content-Type: application/json' -d "$shared_batch" \
+    | jq -r '.items[0].content // "absent"'
+}
+for port in "$PORT_2" "$PORT_3"; do
+  [[ "$(read_shared_content "$port")" == before ]]
+  curl -fsS "http://127.0.0.1:$port/metrics" | grep -q '^memshare_workspace_batch_hits_total 1$'
+done
+curl -fsS -X PATCH "http://127.0.0.1:$PORT_1/v1/memories/$shared_id" \
+  -H "Authorization: Bearer $TOKEN_A" -H 'Content-Type: application/json' \
+  -d '{"version":1,"content":"after"}' >/dev/null
+[[ "$(read_shared_content "$PORT_2")" == after ]]
+curl -fsS -X DELETE "http://127.0.0.1:$PORT_1/v1/memories/$shared_id?version=2" \
+  -H "Authorization: Bearer $TOKEN_A" >/dev/null
+[[ "$(read_shared_content "$PORT_3")" == absent ]]
 
 agent_source_body="$(jq -cn --arg workspace "$workspace_a" '{name:"source-agent",workspace_id:$workspace,expires_at:null}')"
 agent_target_body="$(jq -cn --arg workspace "$workspace_a" '{name:"target-agent",workspace_id:$workspace,expires_at:null}')"
@@ -140,7 +179,7 @@ jq -n \
   --arg commit "$commit" \
   --arg memory_id "$memory_id" \
   --arg handoff_id "$handoff_id" \
-  '{status:"passed",instances:3,transport:"native-process",database:"shared-postgresql",commit:$commit,memory_id:$memory_id,handoff_id:$handoff_id,checks:["readiness","cross-process-idempotency","cross-process-read","tenant-isolation","cross-process-handoff","mcp-initialize","a2a-agent-card","admin-query","audit-chain","metrics"],timestamp:$timestamp}' >"$REPORT"
+  '{status:"passed",instances:3,transport:"native-process",database:"shared-postgresql",commit:$commit,memory_id:$memory_id,handoff_id:$handoff_id,checks:["readiness","cross-process-idempotency","cross-process-read","batch-read-isolation","workspace-cache-invalidation","tenant-isolation","cross-process-handoff","mcp-initialize","a2a-agent-card","admin-query","audit-chain","metrics"],timestamp:$timestamp}' >"$REPORT"
 
 echo "Multi-process verification passed"
 echo "Report: $REPORT"

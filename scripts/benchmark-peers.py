@@ -30,9 +30,8 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
-async def memshare(stack, tmp, clients, processes):
+async def memshare(stack, tmp, clients, processes, *, binary, background_rows, capacity):
     owner, runtime, role = stack.enter_context(helpers["database"]())
-    binary = ROOT / "target/release/llm-memshare"
     token = secrets.token_hex(32)
     env = dict(os.environ, MEMSHARE_DATABASE_URL=owner, MEMSHARE_BOOTSTRAP_TOKEN=token)
 
@@ -50,6 +49,18 @@ async def memshare(stack, tmp, clients, processes):
     """,
     )
     ws = cli("bootstrap", "--tenant", "a", "--workspace", "main", "--user", "a")["workspace_id"]
+    if background_rows:
+        helpers["sql"](owner, f"""
+            SELECT set_config('memshare.tenant_id', id::text, false) FROM memshare.tenants;
+            UPDATE memshare.tenant_limits SET max_memories = {capacity};
+            INSERT INTO memshare.memories
+                (tenant_id,id,workspace_id,scope,scope_id,creator_principal_id,kind,content)
+            SELECT w.tenant_id,gen_random_uuid(),w.id,'workspace',w.id,p.id,'fact',
+                   'Background ' || n || ' ' || repeat('shared context ', 8)
+              FROM memshare.workspaces w JOIN memshare.principals p USING (tenant_id)
+              CROSS JOIN generate_series(1,{background_rows}) AS n;
+        """)
+        helpers["sql"](owner, "VACUUM ANALYZE memshare.memories")
     other = cli("provision-tenant", "--tenant", "b", "--workspace", "main", "--user", "b")
     conn = stack.enter_context(
         helpers["serve"](
@@ -145,7 +156,7 @@ async def langmem(stack, tmp, clients, processes):
     return write, read, probe
 
 
-async def mem0(stack, tmp, clients, processes):
+def open_mem0(stack, tmp):
     os.environ.update(MEM0_DIR=str(tmp), MEM0_TELEMETRY="false")
     from mem0 import Memory
     from mem0.embeddings.mock import MockEmbeddings
@@ -168,6 +179,11 @@ async def mem0(stack, tmp, clients, processes):
     memory.embedding_model = MockEmbeddings()
     stack.callback(memory.vector_store.client.close)
     stack.callback(memory.db.close)
+    return memory
+
+
+async def mem0(stack, tmp, clients, processes):
+    memory = open_mem0(stack, tmp)
     lock = threading.Lock()
 
     def add(text):
@@ -225,7 +241,7 @@ async def graphiti(stack, tmp, clients, processes):
     return write, read, probe
 
 
-async def letta(stack, tmp, clients, processes):
+async def open_letta(stack, tmp, clients):
     owner, runtime, role = stack.enter_context(helpers["database"]())
     os.environ.update(
         LETTA_DIR=str(tmp),
@@ -234,7 +250,6 @@ async def letta(stack, tmp, clients, processes):
         LETTA_TELEMETRY_ENABLED="false",
     )
     from letta import orm
-    from letta.schemas.block import Block
     from letta.schemas.user import User
     from letta.server.db import engine
     from letta.services.block_manager import BlockManager
@@ -255,6 +270,13 @@ async def letta(stack, tmp, clients, processes):
             )
     actor = User(name="writer", organization_id="org-a")
     service = BlockManager()
+    return engine, orm, actor, service
+
+
+async def letta(stack, tmp, clients, processes):
+    _, _, actor, service = await open_letta(stack, tmp, clients)
+    from letta.schemas.block import Block
+    from letta.schemas.user import User
 
     async def write(worker, text):
         return (await service.create_or_update_block_async(Block(label="fact", value=text), actor)).id
@@ -312,15 +334,17 @@ async def phase(count, clients, operation):
 async def main(args):
     processes = [psutil.Process()]
     versions = {pkg: version(pkg) for pkg in PACKAGES.get(args.adapter, [])}
+    options = {}
     if args.adapter == "memshare":
         import hashlib
 
-        versions["binary_sha256"] = hashlib.sha256(
-            (ROOT / "target/release/llm-memshare").read_bytes()
-        ).hexdigest()
+        binary = Path(os.environ.get("MEMSHARE_BENCH_BINARY", ROOT / "target/release/llm-memshare")).resolve()
+        versions["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+        options = dict(binary=binary, background_rows=args.background_rows,
+                       capacity=args.background_rows + args.seed + args.samples)
     with tempfile.TemporaryDirectory() as tmp:
         async with AsyncExitStack() as stack:
-            write, read, probe = await ADAPTERS[args.adapter](stack, Path(tmp), args.clients, processes)
+            write, read, probe = await ADAPTERS[args.adapter](stack, Path(tmp), args.clients, processes, **options)
             keys = [None] * (args.seed + args.samples)
             texts = [payload(i) for i in range(len(keys))]
 
@@ -346,7 +370,7 @@ async def main(args):
             print(
                 json.dumps(
                     dict(
-                        **vars(args),
+                        **{k: v for k, v in vars(args).items() if v is not None},
                         versions=versions,
                         scope=scope,
                         verified=len(keys),
@@ -366,7 +390,15 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=200)
     parser.add_argument("--samples", type=int, default=100)
     parser.add_argument("--trial", type=int, default=1)
+    parser.add_argument("--build", choices=("baseline", "candidate"),
+                        help="label the binary for paired MemShare trials")
+    parser.add_argument("--background-rows", type=int, default=0,
+                        help="preload additional untimed memories in the MemShare tenant")
     args = parser.parse_args()
+    if args.build and args.adapter != "memshare":
+        parser.error("build labels are supported only by memshare")
+    if args.background_rows < 0 or (args.background_rows and args.adapter != "memshare"):
+        parser.error("background rows must be nonnegative and are supported only by memshare")
     if not 1 <= args.samples <= args.seed or args.seed < 2 * args.clients:
         parser.error("need 1 <= samples <= seed and at least two seed rows per client")
     os.environ.update(LANGCHAIN_TRACING_V2="false", LANGSMITH_TRACING="false", OTEL_SDK_DISABLED="true")

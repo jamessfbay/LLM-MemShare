@@ -16,6 +16,7 @@ LLM-MemShare is a Rust multi-tenant memory and handoff middleware service. The d
 | [Compatibility](COMPATIBILITY.md) | Beta versioning, API, protocol, and migration compatibility expectations. |
 | [Testing](TEST_PLAN.md) | Reproducible commands, coverage/dependency gates, multi-process evidence, and missing coverage. |
 | [Storage benchmarks](BENCHMARKS.md) | Point reads and writes, process memory, access checks, limitations and reproduction commands. |
+| [Retrieval benchmarks](RETRIEVAL_BENCHMARKS.md) | Recent task states, random and repeated batches, native storage APIs, index controls and raw timings. |
 | [Security](SECURITY.md) | Current trust boundaries and release gates. |
 
 ## Design and future delivery

@@ -3,7 +3,7 @@ use std::time::Duration;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
-use sqlx::{migrate::Migrator, postgres::PgPoolOptions, PgPool, Postgres, Transaction};
+use sqlx::{migrate::Migrator, postgres::PgPoolOptions, Connection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{
@@ -17,6 +17,17 @@ pub async fn connect(database_url: &str, max_connections: u32) -> AppResult<PgPo
     PgPoolOptions::new()
         .max_connections(max_connections)
         .acquire_timeout(Duration::from_secs(10))
+        // Avoid a network round trip on every hot checkout. Keep the health
+        // check for idle sockets that may have been closed by an intermediary.
+        .test_before_acquire(false)
+        .before_acquire(|conn, meta| {
+            Box::pin(async move {
+                if meta.idle_for >= Duration::from_secs(1) {
+                    conn.ping().await?;
+                }
+                Ok(true)
+            })
+        })
         .connect(database_url)
         .await
         .map_err(AppError::database)
@@ -68,7 +79,26 @@ WHERE r.rolname=current_user
             "runtime database role {role} cannot execute memshare.authenticate_request(text); apply migration 0005 and its runtime grant"
         )));
     }
+    if !quota_ready(pool).await? {
+        return Err(AppError::config(
+            "Missing quota usage triggers. Apply migration 0007 before serving",
+        ));
+    }
     Ok(())
+}
+
+pub async fn quota_ready(pool: &PgPool) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT count(*) = 9 FROM pg_catalog.pg_trigger t
+           JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
+           CROSS JOIN (VALUES ('insert'), ('update'), ('delete')) AS op(name)
+           WHERE c.relnamespace=to_regnamespace('memshare')
+             AND c.relname IN ('principals','memories','handoffs')
+             AND t.tgname = 'quota_' || c.relname || '_' || op.name
+             AND t.tgenabled IN ('O','A')"#,
+    )
+    .fetch_one(pool)
+    .await?)
 }
 
 pub fn token_hash(token: &str) -> String {

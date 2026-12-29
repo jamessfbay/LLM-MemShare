@@ -107,8 +107,9 @@ The fixed authentication function is the pre-tenant lookup path. It returns iden
 
 ```text
 create -> validate scope + content + provenance
-       -> serialize tenant/principal/operation/idempotency key
-       -> check request hash -> insert memory + key + audit -> commit
+       -> reserve tenant/principal/operation/key in the unique index
+       -> replay a matching live result after authorization, or
+          check scope and quota -> insert -> reauthorize + audit -> commit
 
 update/delete -> find authorized row -> lock row
               -> compare expected version
@@ -116,13 +117,34 @@ update/delete -> find authorized row -> lock row
               -> change content or deleted_at; increment version -> commit
 
 read/list -> filter tenant + authority + deletion + expiry
-          -> apply `(updated_at,id)` cursor + ordering/limit
+          -> optional kind and literal substring filters
+          -> apply (updated_at,id) cursor + ordering/limit
+
+batch read -> validate 1-100 distinct IDs
+           -> select authorized live rows in one database snapshot
+           -> order by input position -> append one batch audit -> commit
 
 history -> reauthorize current live memory
         -> return stored prior versions with an integer version cursor
 ```
 
 Idempotent replay reauthorizes the result. Updates and deletes reject stale versions with 409. Deletion is logical; history and backups can retain content. The history API is unavailable after logical deletion because it first authorizes the current live row. Search is a bounded substring query, with no vector database or background index.
+
+The optional compact batch path preloads only non-expiring workspace content from a repeatable-read snapshot. Each candidate pins its snapshot through the database call. In one statement PostgreSQL authenticates and charges the request, checks the tenant generation, active membership and any required workspace read grant, and appends one success event. The process only assembles the response after success. All other authenticated batches follow the normal row-level path with the existing principal context.
+
+```text
+compact batch -> all IDs in one snapshot? --- no --> ordinary authorized batch
+                       | yes
+                       v
+          authenticate + rate check -------- denied --> 401 / 429
+                       |
+          current generation + access? ----- no --> ordinary authorized batch
+                       | yes
+                       v
+             audit + commit -> ordered content
+```
+
+Updates and deletes of workspace rows rotate the tenant generation inside the writing transaction. Inserts cannot replace an existing primary key without invalidation. A new ID always misses until loaded. Database errors fail the request. Replicas need no invalidation messages or session affinity.
 
 ## Operational control path
 
@@ -139,7 +161,9 @@ audit insert ---------- per-tenant head + SHA-256 ------> hash chain
 all process responses ----------------------------------> in-memory metrics
 ```
 
-Resource quotas serialize on the tenant limit row before counting and inserting. They bound principal rows, non-deleted memories, and queued/claimed handoffs. Request limiting is per credential and uses a fixed database-clock minute, so API processes share the same decision. Audit insertion locks a per-tenant chain head, hashes metadata with the previous event hash, and advances the head. Administrators can recalculate the chain, but database-owner access can rewrite both rows and head; this provides tamper evidence, not external immutability. Metrics are process-local counters and reset on restart. They contain no tenant labels and are not a substitute for capacity, latency, or database monitoring.
+Resource creation locks the tenant limit row and compares stored usage with the configured limit. Statement triggers apply the net change per tenant in the same transaction. Counts include disabled principals and expired but undeleted memories. Only queued and claimed handoffs consume capacity. A claim leaves usage unchanged. Completion and cancellation release capacity. Failed writes roll back both usage and the idempotency reservation. Concurrent writes to one tenant can still queue on its limit row.
+
+Request limiting uses a fixed database-clock minute per credential, so API processes share the same decision. A point read uses the same authorization filter as memory listing. The database inserts the success audit event from the visible result in the same statement. Audit insertion locks a per-tenant chain head, hashes metadata with the previous event hash, and advances the head. Administrators can recalculate the chain, but database-owner access can rewrite both rows and head. Process metrics contain no tenant labels and reset on restart.
 
 ## Cross-LLM task exchange
 
@@ -205,6 +229,7 @@ The API tier is stateless. Related requests may reach different processes; no st
 | --- | --- |
 | `src/main.rs`, `src/config.rs` | CLI, environment configuration, startup, graceful shutdown. |
 | `src/auth.rs` | Bearer authentication, request-window enforcement, request principal context, process metrics. |
+| `src/workspace_cache.rs` | Optional workspace snapshot, eligibility checks and compact batch encoding. |
 | `src/api.rs` | HTTP extraction, policy checks, admin queries, quotas, state transitions, auditing. |
 | `src/model.rs`, `src/error.rs` | Typed payloads/responses and stable error envelope. |
 | `src/adapters.rs`, `contracts/` | Provider-envelope mappings and public contracts. |
