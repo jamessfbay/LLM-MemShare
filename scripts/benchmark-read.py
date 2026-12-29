@@ -51,12 +51,12 @@ def database():
 
 
 @contextlib.contextmanager
-def serve(binary, runtime):
+def serve(binary, runtime, *, connections=1, on_start=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     env = {**os.environ, "MEMSHARE_DATABASE_URL": runtime, "RUST_LOG": "error",
-           "MEMSHARE_BIND": f"127.0.0.1:{port}", "MEMSHARE_DATABASE_MAX_CONNECTIONS": "1"}
+           "MEMSHARE_BIND": f"127.0.0.1:{port}", "MEMSHARE_DATABASE_MAX_CONNECTIONS": str(connections)}
     with subprocess.Popen([binary, "serve"], env=env) as process:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
         try:
@@ -70,6 +70,8 @@ def serve(binary, runtime):
                     time.sleep(0.05)
             else:
                 raise TimeoutError("server did not start")
+            if on_start is not None:
+                on_start(process.pid)
             yield conn
         finally:
             conn.close()

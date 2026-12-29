@@ -63,15 +63,31 @@ External orchestrators run model calls and tool loops. MemShare stores the autho
 | Project | What it stores or manages | When to use it |
 | --- | --- | --- |
 | LLM-MemShare | Versioned records, explicit grants and leased tasks in PostgreSQL | Your application already runs the agents. You need to control which agent can read a record, claim a task or see its result. |
+| [Mem0](https://github.com/mem0ai/mem0) | Memory associated with users, agents and runs | You want to extract and retrieve user preferences across sessions. |
+| [LangMem](https://langchain-ai.github.io/langmem/reference/tools/) | Memory management tools with configurable LangGraph store namespaces | You already use LangGraph and want tools for agents to manage long-term memory. |
 | [Graphiti](https://github.com/getzep/graphiti#readme) | A temporal knowledge graph with semantic, keyword and graph search | You need to trace changes in relationships or query facts as of a particular time. |
 | [Hindsight](https://github.com/hindsightai/hindsight#readme) | Memory banks with retain, recall and reflect operations | You want to retrieve related experiences or generate a response from accumulated memories. |
 | [Letta](https://github.com/letta-ai/letta#readme) | Stateful agents and their persistent memory | You want a platform that also manages the agent runtime. |
 
-The linked projects describe their own capabilities. The measurements below compare two versions of LLM-MemShare only. Graph traversal, semantic recall and model inference perform different work from listing authorized records.
+## Cross-project storage benchmark
+
+How long does it take to fetch one known ID or save one new record? We ran five local integrations on the same Apple M1 Pro. Each started with 200 records of 128 bytes each. Four workers completed 100 reads followed by 100 writes per trial. The table shows the median of three trials. Every ID and payload was checked after each trial.
+
+| Integration path | Read p50 (ms) | Write p50 (ms) | Reads/s | Writes/s |
+| --- | ---: | ---: | ---: | ---: |
+| LLM-MemShare HTTP with agent credentials and audit writes | 1.301 | 3.303 | 2,111 | 1,150 |
+| LangMem tool writes and LangGraph PostgreSQL key reads | 0.476 | 1.188 | 7,949 | 3,040 |
+| Letta 0.16.8 Python block manager with PostgreSQL | 8.458 | 13.851 | 428 | 279 |
+| Mem0 with embedded Qdrant, fixed test vectors and serialized writes | 0.135 | 3.956 | 26,815 | 934 |
+| Graphiti episode nodes with embedded Relate | 2.101 | 4.731 | 1,837 | 817 |
+
+Mem0 had the lowest point-read latency here. LangMem with PostgreSQL had the highest write throughput. Only MemShare crossed an HTTP boundary and exercised agent credentials, grant revocation and per-request audit writes. The other paths used in-process APIs. Each path does different work, so these timings cannot rank complete services or predict semantic retrieval performance.
+
+Hindsight could not start locally because the existing database lacked pgvector and its embedded PostgreSQL instance could not allocate shared memory. See the [full comparison](docs/BENCHMARKS.md) for one- and four-worker p95 latency, memory use, isolation checks, package versions and reproduction steps, or inspect the [raw samples](docs/benchmarks/peer-storage.jsonl).
 
 ## Memory list performance
 
-With **2 million visible records**, fetching the first 50 took about **2–3 ms** after optimization, down from **2.7–2.8 seconds**. Median speedup reached 1,303× in one run and 916× on repeat. The 1,000× target was not consistently met. These measurements cover `GET /v1/memories` without a keyword filter.
+This separate experiment compares **two versions of LLM-MemShare** on `GET /v1/memories` without a keyword filter. With **2 million visible records**, fetching the first 50 took about **2–3 ms** after optimization, down from **2.7–2.8 seconds**. Median speedup reached 1,303× in one run and 916× on repeat. The 1,000× target was not consistently met.
 
 The [raw samples](docs/benchmarks/memory-list.jsonl) include the first page and the page reached with its cursor. Both builds returned identical JSON, including item order and the next cursor. Latencies show baseline → optimized. Speedup uses unrounded medians.
 
