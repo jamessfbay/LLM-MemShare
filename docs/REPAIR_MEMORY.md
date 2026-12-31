@@ -35,3 +35,44 @@ The CLI holds an exclusive directory `flock` through atomic replacement of
 This detects corruption, not deletion, rollback or owner tampering.
 
 Test: `python3 -I tests/test_repair_memory.py -v`.
+
+## Offline review of derived strategies
+
+Before disclosing a derived strategy, check its own grant and every direct
+and transitive parent grant. Each strategy ID is a decision grant `case`.
+Use a trusted, complete parent map (explicit `[]` for leaves) and independently
+verified receipts, not receipts copied from the grants being checked.
+
+From the repository root, with illustrative receipts and Unix seconds:
+
+```python
+from tools.strategy_grants import authorize_review
+
+parents = {"candidate": ["revision"], "revision": ["base"], "base": []}
+receipts = {"candidate": "a" * 64, "revision": "b" * 64, "base": "c" * 64}
+grants = [
+    dict(case=node, scope="review", receipt=digest, recipient="reviewer",
+         expires_at=200, revoked=False)
+    for node, digest in receipts.items()
+]
+assert authorize_review("candidate", parents, receipts, grants, "reviewer", now=100)
+grants.append(dict(grants[-1], revoked=True, expires_at=90))
+assert not authorize_review("candidate", parents, receipts, grants, "reviewer", now=100)
+```
+
+`authorize_review` calls `tools.decision_grant.allowed` for the exact case,
+`review` scope, receipt and recipient. Expiry is exclusive. Any matching
+revocation wins even after it expires. A malformed grant anywhere denies review.
+
+For a different grant source, call `authorize(root, parents, allowed)` from
+the same module. Supply a synchronous `allowed(node_id)` that checks current
+access. Only literal `True` passes. Lookup exceptions, missing nodes, malformed
+parent lists and reachable cycles deny access. Shared ancestors are checked
+at most once per call. Unrelated branches need no grants.
+
+Use a consistent snapshot and recheck with fresh data and time before each
+disclosure. Neither helper authenticates callers, detects omitted edges,
+recalls prior disclosures, nor authorizes execution or deployment. The
+repair CLI does not invoke these helpers automatically.
+
+Test: `python3 -m unittest discover -s tests -p 'test_*grant*.py' -v`.
